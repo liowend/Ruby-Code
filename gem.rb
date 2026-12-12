@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # Easy-to-edit script revision number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.5"
+SCRIPT_REVISION = "2026.12.12.7"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -44,15 +44,22 @@ FileUtils.mkdir_p(BACKUP_DIR)
 FileUtils.mkdir_p(LOGS_DIR)
 FileUtils.mkdir_p(STAMPS_DIR)
 
-def which(cmd)
-  return false if cmd.to_s.empty?
+def find_cmd_path(cmd, fallback = nil)
+  return fallback if cmd.to_s.empty?
 
-  ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).any? do |dir|
-    next false if dir.empty?
+  search_dirs = ENV.fetch("PATH", "").split(File::PATH_SEPARATOR) + %w[/usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin]
+  search_dirs.uniq.each do |dir|
+    next if dir.empty?
 
     bin = File.join(dir, cmd)
-    File.file?(bin) && File.executable?(bin)
+    return bin if File.file?(bin) && File.executable?(bin)
   end
+
+  fallback
+end
+
+def which(cmd)
+  !find_cmd_path(cmd).nil?
 end
 
 def systemd_available?
@@ -238,16 +245,23 @@ end
 def sudoers_rule_content
   users = active_sudo_users
   script_paths = [INSTALL_BIN_PATH, current_script_path].compact.uniq
-  runner_cmds = script_paths.flat_map { |p| [p, "/usr/bin/env ruby #{p}", "/usr/bin/ruby #{p}"] }.join(", ")
-  copy_targets = script_paths.map { |p| "/usr/bin/cp * #{p}, /usr/bin/chmod 0755 #{p}" }.join(", ")
-  sudoers_mgmt_cmds = "/usr/bin/tee #{SUDOERS_PATH}, /usr/bin/cp * #{SUDOERS_PATH}, /usr/bin/chmod 0440 #{SUDOERS_PATH}, /usr/bin/rm -f #{SUDOERS_PATH}, /usr/sbin/visudo -c*, /usr/bin/tee #{SUDOERS_CRON_PATH}, /usr/bin/chmod 0644 #{SUDOERS_CRON_PATH}, /usr/bin/rm -f #{SUDOERS_CRON_PATH}, #{copy_targets}"
+  env_bin = find_cmd_path("env", "/usr/bin/env")
+  ruby_bin = find_cmd_path("ruby", "/usr/bin/ruby")
+  visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
 
-  lines = [
-    "# Managed by gem.ruby (rev #{SCRIPT_REVISION})"
-  ]
+  cmds = []
+  script_paths.each do |p|
+    cmds << p
+    cmds << "#{env_bin} ruby #{p}"
+    cmds << "#{ruby_bin} #{p}"
+  end
+  cmds << "#{visudo_bin} -c*"
+
+  allowed_cmds = cmds.uniq.join(", ")
+  lines = ["# Managed by gem.ruby (rev #{SCRIPT_REVISION})"]
   users.each do |u|
     lines << "Defaults:#{u} !requiretty"
-    lines << "#{u} ALL=(ALL) NOPASSWD: #{runner_cmds}, #{sudoers_mgmt_cmds}"
+    lines << "#{u} ALL=(ALL) NOPASSWD: #{allowed_cmds}"
   end
   "#{lines.join("\n")}\n"
 end
@@ -264,17 +278,35 @@ rescue StandardError
 end
 
 def write_validated_sudoers_file(raw_content)
-  visudo_bin = which("visudo") ? which("visudo") : "/usr/sbin/visudo"
+  visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
+  cp_bin = find_cmd_path("cp", "/bin/cp")
+  chmod_bin = find_cmd_path("chmod", "/bin/chmod")
+  chown_bin = find_cmd_path("chown", "/bin/chown")
+
   Tempfile.create("gem_ruby_sudoers") do |tf|
     tf.write(raw_content)
     tf.flush
-    system("sudo", "chmod", "0440", tf.path, out: File::NULL, err: File::NULL)
-    valid = !File.executable?(visudo_bin) || system("sudo", visudo_bin, "-c", "-f", tf.path, out: File::NULL, err: File::NULL)
-    return false unless valid
+    unless system("sudo", chmod_bin, "0440", tf.path, out: File::NULL, err: File::NULL)
+      warn_say "  Failed to chmod temporary sudoers file #{tf.path}."
+      return false
+    end
 
-    system("sudo", "cp", tf.path, SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
-      system("sudo", "chmod", "0440", SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
-      system("sudo", "chown", "root:root", SUDOERS_PATH, out: File::NULL, err: File::NULL)
+    if File.executable?(visudo_bin)
+      visudo_out, visudo_st = Open3.capture2e("sudo", visudo_bin, "-c", "-f", tf.path)
+      unless visudo_st.success?
+        warn_say "  visudo validation failed: #{visudo_out.strip}"
+        return false
+      end
+    end
+
+    unless system("sudo", cp_bin, tf.path, SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+           system("sudo", chmod_bin, "0440", SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+           system("sudo", chown_bin, "root:root", SUDOERS_PATH, out: File::NULL, err: File::NULL)
+      warn_say "  Failed to copy/set permissions/ownership on #{SUDOERS_PATH} (check sudo access)."
+      return false
+    end
+
+    true
   end
 end
 
@@ -326,10 +358,10 @@ def build_sudoers_repair_shell_cmd
   escaped_invoking = invoking_user ? invoking_user.shellescape : nil
   escaped_sudoers = SUDOERS_PATH.shellescape
   escaped_bin = INSTALL_BIN_PATH.shellescape
-  escaped_visudo = which("visudo") ? which("visudo").shellescape : "/usr/sbin/visudo"
+  escaped_visudo = find_cmd_path("visudo", "/usr/sbin/visudo").shellescape
 
   user_blocks = [escaped_user, escaped_invoking].compact.uniq.map do |u_esc|
-    "printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD: %s, /usr/bin/env ruby %s, /usr/bin/ruby %s, /usr/bin/tee %s, /usr/bin/chmod 0440 %s, /usr/bin/rm -f %s\\n' #{u_esc} #{u_esc} #{escaped_bin} #{escaped_bin} #{escaped_bin} #{escaped_sudoers} #{escaped_sudoers} #{escaped_sudoers} >> \"$tmp\""
+    "printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD: %s, /usr/bin/env ruby %s, /usr/bin/ruby %s, %s -c*\\n' #{u_esc} #{u_esc} #{escaped_bin} #{escaped_bin} #{escaped_bin} #{escaped_visudo} >> \"$tmp\""
   end.join("; ")
 
   "id #{escaped_user} >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
