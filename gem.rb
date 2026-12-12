@@ -16,7 +16,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.25"
+SCRIPT_REVISION = "2026.12.12.27"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -118,6 +118,30 @@ def which(cmd)
   !find_cmd_path(cmd).nil?
 end
 
+@sudo_prompt_attempted = false
+
+def ensure_sudo_session(force_prompt: false)
+  return true if Process.euid.zero?
+  return false unless which("sudo")
+  return true if system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+  return false if @sudo_prompt_attempted || !File.readable?("/dev/tty")
+
+  @sudo_prompt_attempted = true
+  say "First-run setup requires sudo; authenticating..." if force_prompt
+  ok = File.open("/dev/tty", "r+") do |tty|
+    system("sudo", "-v", in: tty, out: tty, err: tty)
+  end
+  !!ok && system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+rescue StandardError
+  false
+end
+
+# Check if /usr/local/bin/gem.ruby or /etc/sudoers.d/gem-ruby exists on startup;
+# if either is missing, ask for sudo first.
+unless File.exist?(INSTALL_BIN_PATH) && File.exist?(SUDOERS_PATH)
+  ensure_sudo_session(force_prompt: true)
+end
+
 def systemd_available?
   File.directory?("/run/systemd/system") && !!which("systemctl")
 end
@@ -175,24 +199,6 @@ def can_run_privileged_cmd?
   return false unless which("sudo")
 
   system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
-end
-
-@sudo_prompt_attempted = false
-
-def ensure_sudo_session
-  return true if Process.euid.zero?
-  return false unless which("sudo")
-  return true if system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
-  return false if @sudo_prompt_attempted || !File.readable?("/dev/tty")
-
-  @sudo_prompt_attempted = true
-  say "Privileged access required; authenticating sudo session..."
-  ok = File.open("/dev/tty", "r+") do |tty|
-    system("sudo", "-v", in: tty, out: tty, err: tty)
-  end
-  !!ok && system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
-rescue StandardError
-  false
 end
 
 def priv_cmd(*args)
