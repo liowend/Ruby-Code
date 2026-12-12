@@ -13,11 +13,10 @@ require "tempfile"
 require "uri"
 require "zlib"
 
-# ============================================================================
-# easy-to-edit script version number
-# ============================================================================
-SCRIPT_REVISION = "2026.12.12.27"
+# easy to edit script version number
+SCRIPT_REVISION = "2026.12.12.28"
 
+# main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
 INSTALL_BIN_PATH = "/usr/local/bin/gem.ruby"
@@ -26,6 +25,7 @@ SUDOERS_SERVICE_NAME = "gem-ruby-sudoers.service"
 SUDOERS_SERVICE_PATH = "/etc/systemd/system/#{SUDOERS_SERVICE_NAME}"
 SUDOERS_CRON_PATH = "/etc/cron.d/gem-ruby-sudoers"
 
+# check if curses gem is available for the menu
 HAS_CURSES = begin
   require "curses"
   true
@@ -38,6 +38,7 @@ DAY = 86_400
 RUN_STAMP = Time.now.strftime("%Y%m%d_%H%M%S")
 INSTALLED_CMDS = {}
 
+# find out who ran the script
 def resolve_initial_user
   u = ENV["USER"].to_s.strip
   u = ENV["GEM_RUBY_CALLER_USER"].to_s.strip if u.empty?
@@ -62,6 +63,7 @@ end
 INITIAL_USER = resolve_initial_user
 puts("USER: #{INITIAL_USER}")
 
+# find the home folder for the user who started the script
 def resolve_initial_home_dir
   caller_name = ENV["GEM_RUBY_CALLER_USER"].to_s.strip
   caller_name = ENV["SUDO_USER"].to_s.strip if caller_name.empty?
@@ -92,14 +94,17 @@ end
 INITIAL_HOME_DIR = resolve_initial_home_dir
 ENV["HOME"] = INITIAL_HOME_DIR unless INITIAL_HOME_DIR.to_s.empty?
 
+# print a normal message
 def say(msg)
   puts(msg)
 end
 
+# print a warning message
 def warn_say(msg)
   warn(msg)
 end
 
+# find where a command lives on the system
 def find_cmd_path(cmd, fallback = nil)
   return fallback if cmd.to_s.empty?
 
@@ -114,12 +119,14 @@ def find_cmd_path(cmd, fallback = nil)
   fallback
 end
 
+# return true if a command exists
 def which(cmd)
   !find_cmd_path(cmd).nil?
 end
 
 @sudo_prompt_attempted = false
 
+# ask for sudo password on the terminal when needed
 def ensure_sudo_session(force_prompt: false)
   return true if Process.euid.zero?
   return false unless which("sudo")
@@ -136,20 +143,22 @@ rescue StandardError
   false
 end
 
-# Check if /usr/local/bin/gem.ruby or /etc/sudoers.d/gem-ruby exists on startup;
-# if either is missing, ask for sudo first.
+# ask for sudo right away if the installed script or sudoers file is missing
 unless File.exist?(INSTALL_BIN_PATH) && File.exist?(SUDOERS_PATH)
   ensure_sudo_session(force_prompt: true)
 end
 
+# check if systemd is running
 def systemd_available?
   File.directory?("/run/systemd/system") && !!which("systemctl")
 end
 
+# check if cron is available
 def cron_available?
   !!(which("cron") || which("crond") || which("crontab") || Dir.exist?("/etc/cron.d"))
 end
 
+# get the normal non-root user name
 def target_non_root_user
   candidate = INITIAL_USER.to_s.strip
   candidate = ENV["GEM_RUBY_CALLER_USER"].to_s.strip if candidate.empty? || candidate == "root" || candidate == SERVICE_USER
@@ -167,6 +176,7 @@ def target_non_root_user
   candidate
 end
 
+# get the home folder of the normal user
 def caller_home_dir
   u = target_non_root_user
   if u && !u.empty?
@@ -180,6 +190,7 @@ def caller_home_dir
   INITIAL_HOME_DIR
 end
 
+# check if running as the gemruby service user
 def running_as_service_user?
   return false if SERVICE_USER.to_s.empty?
 
@@ -188,12 +199,14 @@ rescue ArgumentError, TypeError
   false
 end
 
+# get current user name
 def current_uid_name
   Etc.getpwuid(Process.euid).name
 rescue ArgumentError, TypeError
   Process.euid.to_s
 end
 
+# check if sudo works without asking for a password right now
 def can_run_privileged_cmd?
   return true if Process.euid.zero?
   return false unless which("sudo")
@@ -201,6 +214,7 @@ def can_run_privileged_cmd?
   system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
 end
 
+# add sudo -n when needed
 def priv_cmd(*args)
   if Process.euid.zero?
     args
@@ -211,6 +225,7 @@ def priv_cmd(*args)
   end
 end
 
+# make sure a folder exists and has good permissions
 def ensure_dir_for_service_user(dir_path)
   return false if dir_path.to_s.empty?
 
@@ -255,6 +270,7 @@ rescue StandardError
   false
 end
 
+# folders for backups, logs, and time stamps
 BACKUP_DIR = File.join(INITIAL_HOME_DIR, "backup")
 LOGS_DIR = File.join(INITIAL_HOME_DIR, "logs")
 STAMPS_DIR = File.join(LOGS_DIR, ".stamps")
@@ -262,10 +278,12 @@ ensure_dir_for_service_user(BACKUP_DIR)
 ensure_dir_for_service_user(LOGS_DIR)
 ensure_dir_for_service_user(STAMPS_DIR)
 
+# users that should get sudo rules
 def active_sudo_users
   [SERVICE_USER, target_non_root_user].compact.map(&:strip).reject(&:empty?).uniq
 end
 
+# check if gemruby user exists
 def service_user_exists?
   return false if SERVICE_USER.to_s.empty?
 
@@ -275,6 +293,7 @@ rescue ArgumentError
   false
 end
 
+# get home folder path for gemruby user
 def service_user_home_dir
   return "/home/#{SERVICE_USER}" if SERVICE_USER.to_s.empty?
 
@@ -288,13 +307,39 @@ def service_user_home_dir
   "/home/#{SERVICE_USER}"
 end
 
+# create the gemruby user before making its home folder
+def ensure_service_user_exists
+  return true if SERVICE_USER.to_s.empty?
+  return true if system("id", SERVICE_USER, out: File::NULL, err: File::NULL)
+
+  say "Creating dedicated user '#{SERVICE_USER}'..."
+  created = if Process.euid.zero?
+              system("useradd", "-r", "-m", "-d", service_user_home_dir, "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
+                system("useradd", "-r", "-m", "-d", service_user_home_dir, "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+            elsif can_run_privileged_cmd?
+              system("sudo", "-n", "useradd", "-r", "-m", "-d", service_user_home_dir, "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
+                system("sudo", "-n", "useradd", "-r", "-m", "-d", service_user_home_dir, "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+            else
+              false
+            end
+
+  if created || system("id", SERVICE_USER, out: File::NULL, err: File::NULL)
+    say "Created user '#{SERVICE_USER}'."
+    true
+  else
+    warn_say "Failed to create user '#{SERVICE_USER}'."
+    false
+  end
+rescue StandardError => e
+  warn_say "Service user creation error: #{e.message}"
+  false
+end
+
+# make sure the gemruby user home folder exists and belongs to gemruby
 def ensure_service_user_home_dir
   return false if SERVICE_USER.to_s.empty?
 
   home_dir = service_user_home_dir
-  return true if Dir.exist?(home_dir)
-  return false unless Process.euid.zero? || can_run_privileged_cmd?
-
   pw = begin
     Etc.getpwnam(SERVICE_USER)
   rescue ArgumentError
@@ -311,6 +356,17 @@ def ensure_service_user_home_dir
                else
                  "#{SERVICE_USER}:#{SERVICE_USER}"
                end
+
+  if Dir.exist?(home_dir)
+    if Process.euid.zero?
+      FileUtils.chown_R(pw ? pw.uid : SERVICE_USER, pw ? pw.gid : SERVICE_USER, home_dir)
+    elsif can_run_privileged_cmd?
+      system("sudo", "-n", "chown", "-R", owner_spec, home_dir, out: File::NULL, err: File::NULL)
+    end
+    return true
+  end
+
+  return false unless Process.euid.zero? || can_run_privileged_cmd?
 
   say "Ensuring home directory #{home_dir} exists for #{SERVICE_USER}..."
   ok = if Process.euid.zero?
@@ -334,6 +390,7 @@ rescue StandardError => e
   false
 end
 
+# get path to this running script
 def current_script_path
   src = __FILE__.to_s
   return nil if src.empty?
@@ -343,6 +400,7 @@ rescue StandardError
   nil
 end
 
+# get file modified time in seconds
 def file_mtime_epoch(path)
   return nil unless path && File.exist?(path)
 
@@ -354,11 +412,13 @@ rescue StandardError
   nil
 end
 
+# read SCRIPT_REVISION from script text
 def extract_script_revision(source)
   m = source.match(/^\s*SCRIPT_REVISION\s*=\s*["']([^"']+)["']/)
   m ? m[1].strip : nil
 end
 
+# check if remote version is newer than local version
 def newer_revision?(remote_rev, local_rev)
   return false if remote_rev.to_s.empty? || local_rev.to_s.empty?
   return false if remote_rev == local_rev
@@ -372,6 +432,7 @@ rescue StandardError
   false
 end
 
+# read revision tag from cron file
 def extract_cron_revision(cron_text)
   return nil if cron_text.to_s.empty?
 
@@ -382,6 +443,7 @@ def extract_cron_revision(cron_text)
   rev.empty? ? nil : rev
 end
 
+# check if cron file needs a rewrite
 def cron_needs_update?(current_cron, desired_cron)
   return true if current_cron.to_s.empty?
 
@@ -393,6 +455,7 @@ def cron_needs_update?(current_cron, desired_cron)
   true
 end
 
+# download text from a url with redirect support
 def http_get_text(url_str, limit = 5)
   raise "Too many HTTP redirects" if limit <= 0
 
@@ -416,6 +479,7 @@ def http_get_text(url_str, limit = 5)
   end
 end
 
+# write script file and make it executable
 def install_script_bytes(bytes, target_path)
   return false if target_path.to_s.empty?
 
@@ -438,6 +502,7 @@ def install_script_bytes(bytes, target_path)
   end
 end
 
+# check github for a newer script version and update if valid
 def ensure_remote_script_updated
   return if ENV["GEM_RUBY_SKIP_SELF_UPDATE"] == "1"
 
@@ -482,6 +547,7 @@ rescue StandardError => e
   warn_say "Remote update check skipped/failed: #{e.message}"
 end
 
+# copy script to /usr/local/bin/gem.ruby if missing or newer
 def ensure_self_installed_and_synced
   src_path = current_script_path
   return unless src_path && File.file?(src_path)
@@ -515,6 +581,7 @@ rescue StandardError => e
   warn_say "Self-install/sync error: #{e.message}"
 end
 
+# build text for the passwordless sudoers file
 def sudoers_rule_content
   users = active_sudo_users
   script_paths = [INSTALL_BIN_PATH, current_script_path].compact.uniq
@@ -536,6 +603,7 @@ def sudoers_rule_content
   "#{lines.join("\n")}\n"
 end
 
+# check sudoers syntax with visudo
 def sudoers_valid_file?(path)
   return false unless path && File.readable?(path)
 
@@ -555,6 +623,7 @@ rescue StandardError
   false
 end
 
+# check if our sudoers lines are already in place
 def sudoers_entry_present?
   return false unless File.readable?(SUDOERS_PATH)
 
@@ -566,6 +635,7 @@ rescue StandardError
   false
 end
 
+# check if sudoers file needs updating
 def sudoers_needs_update?(desired)
   return true unless File.exist?(SUDOERS_PATH) && File.readable?(SUDOERS_PATH)
   return true unless sudoers_entry_present?
@@ -577,6 +647,7 @@ rescue StandardError
   true
 end
 
+# test and save the sudoers file with root:root and 0440 permissions
 def write_validated_sudoers_file(raw_content)
   visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
 
@@ -623,25 +694,9 @@ rescue StandardError => e
   false
 end
 
+# make sure the user, home folder, and sudoers file are ready
 def ensure_service_user_and_sudoers
-  unless system("id", SERVICE_USER, out: File::NULL, err: File::NULL)
-    say "Creating dedicated user '#{SERVICE_USER}'..."
-    created = if Process.euid.zero?
-                system("useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
-                  system("useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
-              elsif can_run_privileged_cmd?
-                system("sudo", "-n", "useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
-                  system("sudo", "-n", "useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
-              else
-                false
-              end
-    if created
-      say "Created user '#{SERVICE_USER}'."
-    else
-      warn_say "Failed to create user '#{SERVICE_USER}'."
-    end
-  end
-
+  ensure_service_user_exists
   ensure_service_user_home_dir
 
   desired = sudoers_rule_content
@@ -656,6 +711,7 @@ rescue StandardError => e
   warn_say "User/sudoers setup error: #{e.message}"
 end
 
+# shell snippet to restore the sudoers file if deleted
 def build_sudoers_repair_shell_cmd
   escaped_user = SERVICE_USER.shellescape
   invoking_user = target_non_root_user
@@ -670,7 +726,7 @@ def build_sudoers_repair_shell_cmd
     "printf '%s ALL=(ALL) NOPASSWD: %s, %s ruby %s, %s %s\\n' #{u_esc} #{escaped_bin} #{escaped_env} #{escaped_bin} #{escaped_ruby} #{escaped_bin} >> \"$tmp\""
   end.join("; ")
 
-  "id #{escaped_user} >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
+  "id #{escaped_user} >/dev/null 2>&1 || useradd -r -m -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
   "if [ -x #{escaped_bin} ] && ! grep -qF #{escaped_bin} #{escaped_sudoers} 2>/dev/null; then " \
   "tmp=$(mktemp); printf '# managed by gem.ruby watchdog (rev %s)\\n' #{SCRIPT_REVISION.shellescape} > \"$tmp\"; " \
   "#{user_blocks}; chmod 0440 \"$tmp\"; " \
@@ -678,6 +734,7 @@ def build_sudoers_repair_shell_cmd
   "rm -f \"$tmp\"; fi"
 end
 
+# systemd service file to repair sudoers on boot
 def sudoers_service_unit_content
   watch_cmd = build_sudoers_repair_shell_cmd
   quoted_exec_start = watch_cmd.gsub("'", "'\\\\''")
@@ -697,6 +754,7 @@ def sudoers_service_unit_content
   UNIT
 end
 
+# shell command run by the hourly cron job
 def build_cron_maintenance_shell_cmd
   repair_cmd = build_sudoers_repair_shell_cmd
   escaped_bin = INSTALL_BIN_PATH.shellescape
@@ -753,6 +811,7 @@ def build_cron_maintenance_shell_cmd
   "#{repair_cmd}; #{svc_check_and_fix}; #{mint_snapd_cmd}; #{self_update_cmd}"
 end
 
+# install or update the cron job for boot repair and hourly updates
 def ensure_sudoers_cron_job
   unless cron_available?
     warn_say "No cron daemon/directory detected; skipping cron job setup."
@@ -809,6 +868,7 @@ rescue StandardError => e
   warn_say "Cron job setup error: #{e.message}"
 end
 
+# install cron job and systemd service watchdog
 def ensure_sudoers_watchdog_service
   ensure_sudoers_cron_job
   return unless systemd_available?
@@ -856,6 +916,7 @@ rescue StandardError => e
   warn_say "Systemd watchdog setup error: #{e.message}"
 end
 
+# read command line flags like -u and -h
 def parse_cli_options(argv = ARGV)
   opts = { auto_section_a: false }
   parser = OptionParser.new do |p|
@@ -874,7 +935,9 @@ end
 
 CLI_OPTS = parse_cli_options(ARGV)
 
+# run startup setup in order: sudo, user first, then home folder, updates, sync, sudoers, and watchdog
 ensure_sudo_session unless Process.euid.zero?
+ensure_service_user_exists unless Process.euid.zero?
 ensure_service_user_home_dir unless Process.euid.zero?
 ensure_remote_script_updated
 ensure_self_installed_and_synced
@@ -917,10 +980,12 @@ end
 
 archive_old_logs(LOGS_DIR)
 
+# thread locks for safe logging
 LOG_LOCKS = Hash.new { |h, k| h[k] = Mutex.new }
 LOG_LOCKS_MUTEX = Mutex.new
 STDOUT_MUTEX = Mutex.new
 
+# make a log file path for one step
 def step_log_path(label)
   slug = label.to_s.downcase.gsub(/[^a-z0-9]+/, "_").gsub(/\A_+|_+\z/, "")
   slug = "step" if slug.empty?
@@ -929,10 +994,12 @@ end
 
 MAIN_LOG_FILE = step_log_path("run")
 
+# pick current thread log file or the main log file
 def current_log_file
   Thread.current[:step_log_file] || MAIN_LOG_FILE
 end
 
+# write a timestamped line to the log file
 def log_line(msg, path = current_log_file)
   target = path || MAIN_LOG_FILE
   lock = LOG_LOCKS_MUTEX.synchronize { LOG_LOCKS[target] }
@@ -946,6 +1013,7 @@ rescue StandardError
   nil
 end
 
+# write raw command output to the log file
 def append_log_raw(raw, path = current_log_file)
   return if raw.to_s.empty?
 
@@ -961,6 +1029,7 @@ rescue StandardError
   nil
 end
 
+# read a line of input from the user terminal
 def ask_tty(prompt)
   return nil unless File.readable?("/dev/tty")
 
@@ -973,10 +1042,12 @@ def ask_tty(prompt)
   end
 end
 
+# check if the user is on a wayland desktop session
 def wayland_session?
   !ENV["WAYLAND_DISPLAY"].to_s.strip.empty? || ENV["XDG_SESSION_TYPE"].to_s.strip.downcase == "wayland"
 end
 
+# save a copy of a config file before changing it
 def backup_config_file(path)
   return nil unless path && File.exist?(path)
 
@@ -1004,6 +1075,7 @@ def stamp_file_path(key)
   File.join(STAMPS_DIR, "#{safe}.stamp")
 end
 
+# check if a saved timestamp is older than max_age_sec
 def stamp_stale?(key, max_age_sec = DAY)
   path = stamp_file_path(key)
   return true unless File.exist?(path)
@@ -1017,6 +1089,7 @@ rescue StandardError
   true
 end
 
+# save current time in a stamp file
 def record_stamp!(key)
   ensure_dir_for_service_user(STAMPS_DIR)
   File.write(stamp_file_path(key), "#{NOW}\n")
@@ -1068,6 +1141,7 @@ def verbose_cmd_args(cmd)
   end
 end
 
+# run a command and save its output to the log file
 def run_quiet_logged(*cmd, chdir: nil, log_path: current_log_file)
   opts = {}
   opts[:chdir] = chdir if chdir
@@ -1118,6 +1192,7 @@ rescue StandardError => e
   false
 end
 
+# check if we can run a command as the normal user
 def can_run_as_human_user?
   u = target_non_root_user
   return false if u.nil? || u.empty?
@@ -1127,6 +1202,7 @@ def can_run_as_human_user?
   system("sudo", "-n", "-u", u, "true", out: File::NULL, err: File::NULL)
 end
 
+# run a command as the normal user and log the result
 def run_human_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_file)
   u = target_non_root_user
   home_dir = caller_home_dir
@@ -1151,6 +1227,7 @@ def run_human_logged(*cmd, chdir: nil, interactive: false, log_path: current_log
   end
 end
 
+# run a command with admin rights and log the result
 def run_priv_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_file)
   if running_as_service_user?
     return run_human_logged(*cmd, chdir: chdir, interactive: interactive, log_path: log_path)
@@ -1164,6 +1241,7 @@ def run_priv_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_
   end
 end
 
+# read /etc/os-release into a hash
 def read_os_release
   return {} unless File.readable?("/etc/os-release")
 
@@ -1177,6 +1255,7 @@ def read_os_release
   end
 end
 
+# guess main distro family (debian, arch, fedora, or other)
 def detect_distro(os_rel)
   tokens = " #{os_rel['ID']} #{os_rel['ID_LIKE']} ".downcase
   return "debian" if tokens.include?(" debian ") || tokens.include?(" ubuntu ") || tokens.include?(" linuxmint ")
@@ -1186,11 +1265,13 @@ def detect_distro(os_rel)
   "other"
 end
 
+# check if the system is linux mint
 def linux_mint?(os_rel)
   tokens = " #{os_rel['ID']} #{os_rel['ID_LIKE']} ".downcase
   tokens.include?(" linuxmint ") || tokens.include?(" mint ")
 end
 
+# check if this is a newer ubuntu release (not mint)
 def modern_ubuntu?(os_rel)
   return false if linux_mint?(os_rel)
 
@@ -1206,6 +1287,7 @@ def modern_ubuntu?(os_rel)
   (major > 20) || (major == 20 && minor >= 4) || (major == 19 && minor >= 10)
 end
 
+# get debian or ubuntu release codename
 def deb_codename(os_rel)
   name = os_rel["UBUNTU_CODENAME"] || os_rel["VERSION_CODENAME"] || ""
   if name.empty? && which("lsb_release")
@@ -1215,6 +1297,7 @@ def deb_codename(os_rel)
   name
 end
 
+# map helper commands to package names per distro
 PKG_MAP = {
   ["debian", "pgrep"] => "procps",
   ["debian", "fuser"] => "psmisc",
@@ -1249,6 +1332,7 @@ FLATPAK_PKGS = {
   "fedora" => ["flatpak"]
 }.freeze
 
+# install a small helper tool if it is missing
 def need_cmd(cmd, distro, pms)
   return true if which(cmd)
   return false if INSTALLED_CMDS[cmd]
@@ -1272,6 +1356,7 @@ def need_cmd(cmd, distro, pms)
   ok && which(cmd)
 end
 
+# install git using the distro package manager
 def install_git_for_distro(distro, pms)
   return true if which("git")
 
@@ -1291,6 +1376,7 @@ def install_git_for_distro(distro, pms)
   ok && which("git")
 end
 
+# retry a command a few times if it fails
 def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv)
   1.upto(tries) do |n|
     ok = case mode
@@ -1313,6 +1399,7 @@ def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv
   end
 end
 
+# find running apt or dpkg processes
 def apt_pids(distro, pms)
   return [] unless need_cmd("pgrep", distro, pms)
 
@@ -1326,6 +1413,7 @@ def apt_pids(distro, pms)
    .sort
 end
 
+# stop stuck apt or dpkg processes if any are running
 def stop_apt_procs(distro, pms)
   pids = apt_pids(distro, pms)
   return true if pids.empty?
@@ -1347,6 +1435,7 @@ def stop_apt_procs(distro, pms)
   apt_pids(distro, pms).empty?
 end
 
+# update aur packages on arch using yay or paru
 def update_aur(pms)
   if Process.euid.zero?
     say "  Running as root; skipping AUR."
@@ -1363,6 +1452,7 @@ def update_aur(pms)
   end
 end
 
+# pick the right arch kernel headers package name
 def arch_kernel_headers_pkg(kver = Etc.uname[:release].to_s)
   s = kver.to_s.downcase
   if s.include?("-lts")
@@ -1376,6 +1466,7 @@ def arch_kernel_headers_pkg(kver = Etc.uname[:release].to_s)
   end
 end
 
+# turn an arch kernel package name into its headers package name
 def arch_headers_pkg_for_kernel_pkg(kernel_pkg)
   pkg = kernel_pkg.to_s.strip
   return nil if pkg.empty?
@@ -1405,12 +1496,14 @@ def arch_installed_kernel_pkgs(pms)
   end.uniq.sort
 end
 
+# check if a single arch package is installed
 def arch_pkg_installed?(pms, pkg)
   return false if pkg.to_s.empty? || !pms[:pacman]
 
   run_quiet_logged("pacman", "-Qq", pkg)
 end
 
+# list missing arch header packages for active and installed kernels
 def arch_needed_headers_pkgs(pms, kver = Etc.uname[:release].to_s)
   pkgs = []
   active_hdr = arch_kernel_headers_pkg(kver)
@@ -1430,6 +1523,7 @@ def arch_needed_headers_pkgs(pms, kver = Etc.uname[:release].to_s)
   pkgs.uniq.reject { |hdr| arch_pkg_installed?(pms, hdr) }
 end
 
+# check if kernel headers are already installed
 def has_headers?(distro, pms)
   kver = Etc.uname[:release].to_s
   return false if kver.empty?
@@ -1450,6 +1544,7 @@ def has_headers?(distro, pms)
   end
 end
 
+# install kernel headers for the current distro
 def install_headers(distro, pms)
   kver = Etc.uname[:release].to_s
   if has_headers?(distro, pms)
@@ -1494,6 +1589,7 @@ def install_headers(distro, pms)
   has_headers?(distro, pms)
 end
 
+# install kernel headers and devel packages on fedora for virtualbox
 def install_fedora_vbox_kernel_pkgs(pms)
   return false unless pms[:dnf]
 
@@ -1506,6 +1602,7 @@ def install_fedora_vbox_kernel_pkgs(pms)
   base_ok
 end
 
+# check if virtualbox is already on the system
 def vbox_present?(distro, pms)
   return true if %w[vboxmanage VBoxManage vboxconfig].any? { |c| which(c) } || File.executable?("/sbin/vboxconfig")
   return true if File.executable?("/usr/lib/virtualbox/vboxdrv.sh")
@@ -1527,6 +1624,7 @@ def vbox_present?(distro, pms)
   end
 end
 
+# download a file from a url
 def fetch_url(url, dest)
   need_cmd("curl", "other", {})
   if which("curl")
@@ -1551,6 +1649,7 @@ def install_arch_vbox_dkms_deps(pms)
             "virtualbox-host-dkms", *hdr_list, "gcc", "make", "dkms")
 end
 
+# ask user how they want to install virtualbox
 def prompt_vbox_install_choice
   say "  VirtualBox is not installed. Choose an installation option:"
   say "    [1] distro   - Install from distro package manager"
@@ -1574,6 +1673,7 @@ def prompt_vbox_install_choice
   end
 end
 
+# install virtualbox from the distro package manager
 def install_vbox_from_distro(distro, pms)
   case distro
   when "debian"
@@ -1603,6 +1703,7 @@ def install_vbox_from_distro(distro, pms)
   end
 end
 
+# add oracle's upstream virtualbox repo and install virtualbox
 def install_vbox_from_upstream(distro, pms, os_rel)
   case distro
   when "debian"
@@ -1669,25 +1770,27 @@ def install_vbox_from_upstream(distro, pms, os_rel)
   end
 end
 
+# install virtualbox if missing and return [ok, installed_now, source]
 def maybe_install_vbox(distro, pms, os_rel)
-  return [true, false] if vbox_present?(distro, pms)
+  return [true, false, :existing] if vbox_present?(distro, pms)
 
   choice = prompt_vbox_install_choice
   case choice
   when :skip
     say "  Skipping VirtualBox installation."
-    [true, false]
+    [true, false, :skipped]
   when :distro
     ok = install_vbox_from_distro(distro, pms)
-    [!!ok, !!ok]
+    [!!ok, !!ok, :distro]
   when :upstream
     ok = install_vbox_from_upstream(distro, pms, os_rel)
-    [!!ok, !!ok]
+    [!!ok, !!ok, :upstream]
   else
-    [false, false]
+    [false, false, :none]
   end
 end
 
+# check if a linux group exists
 def group_exists?(group_name)
   return false if group_name.to_s.empty?
 
@@ -1697,6 +1800,7 @@ rescue ArgumentError
   false
 end
 
+# create vboxusers group if needed
 def ensure_vboxusers_group
   return true if group_exists?("vboxusers")
 
@@ -1709,6 +1813,7 @@ def ensure_vboxusers_group
   run_priv_logged("groupadd", "vboxusers") && group_exists?("vboxusers")
 end
 
+# check if a user is already in vboxusers
 def user_in_vboxusers?(username)
   return false if username.to_s.empty?
 
@@ -1716,6 +1821,7 @@ def user_in_vboxusers?(username)
   st.success? && out.split.include?("vboxusers")
 end
 
+# add the normal user to vboxusers so virtualbox can access usb
 def add_user_to_vboxusers
   user = target_non_root_user
   unless user
@@ -1747,6 +1853,7 @@ def add_user_to_vboxusers
   end
 end
 
+# run vboxconfig or vboxdrv.sh for upstream virtualbox installs
 def run_vboxconfig_cmd(force: false)
   if !force && !stamp_stale?("vboxconfig")
     say "  vboxconfig run within 24h; skipping."
@@ -1764,14 +1871,15 @@ def run_vboxconfig_cmd(force: false)
        elsif File.executable?("/usr/lib/virtualbox/vboxdrv.sh")
          run_priv_logged("/usr/lib/virtualbox/vboxdrv.sh", "setup")
        else
-         warn_say "  VirtualBox installed, but /sbin/vboxconfig / vboxdrv.sh not found."
-         false
+         say "  No /sbin/vboxconfig or vboxdrv.sh script found; skipping."
+         true
        end
 
   record_stamp!("vboxconfig") if ok
   ok
 end
 
+# load the vboxdrv kernel module if not loaded yet
 def load_vboxdrv_module
   if File.directory?("/sys/module/vboxdrv")
     say "  vboxdrv kernel module is already loaded."
@@ -1782,6 +1890,7 @@ def load_vboxdrv_module
   run_priv_logged("modprobe", "vboxdrv")
 end
 
+# check if homebrew is installed
 def brew_installed?(pms)
   return true if pms[:brew] || which("brew")
 
@@ -1790,6 +1899,7 @@ def brew_installed?(pms)
   end
 end
 
+# find the brew command path
 def resolve_brew_bin
   return find_cmd_path("brew") if which("brew")
 
@@ -1798,6 +1908,52 @@ def resolve_brew_bin
   end
 end
 
+# add brew shellenv to user shell startup files after a successful install
+def configure_brew_path_in_shell_profile(brew_bin)
+  return false if brew_bin.to_s.empty?
+
+  home = caller_home_dir.to_s
+  return false if home.empty?
+
+  shellenv_cmd = "eval \"$(#{brew_bin} shellenv)\""
+  targets = [File.join(home, ".bashrc")]
+  zshrc = File.join(home, ".zshrc")
+  targets << zshrc if File.exist?(zshrc)
+
+  changed_any = false
+  targets.each do |rc_path|
+    existing = File.exist?(rc_path) ? (File.read(rc_path) rescue "") : ""
+    next if existing.include?(shellenv_cmd) || existing.include?(brew_bin)
+
+    backup_config_file(rc_path) if File.exist?(rc_path)
+    addition = "\n# add homebrew to path\n#{shellenv_cmd}\n"
+    written = if File.writable?(rc_path) || (!File.exist?(rc_path) && File.writable?(home))
+                File.open(rc_path, "a") { |f| f.write(addition) }
+                true
+              else
+                Tempfile.create("brew_rc") do |tf|
+                  tf.write(existing + addition)
+                  tf.flush
+                  run_priv_logged("cp", tf.path, rc_path)
+                end
+              end
+    if written
+      say "  Added Homebrew to #{rc_path}."
+      changed_any = true
+    end
+  end
+
+  brew_dir = File.dirname(brew_bin)
+  unless ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).include?(brew_dir)
+    ENV["PATH"] = "#{brew_dir}:#{ENV.fetch('PATH', '')}"
+  end
+  changed_any || File.exist?(targets.first)
+rescue StandardError => e
+  warn_say "  Could not add Homebrew to shell profile: #{e.message}"
+  false
+end
+
+# check if flatpak is installed
 def flatpak_installed?(pms)
   return true if pms[:flatpak] || which("flatpak")
 
@@ -1806,6 +1962,7 @@ def flatpak_installed?(pms)
   end
 end
 
+# check if snap is installed
 def snap_installed?(pms)
   return true if pms[:snap] || which("snap")
 
@@ -1814,6 +1971,7 @@ def snap_installed?(pms)
   end
 end
 
+# remove linux mint apt files that block snapd
 def unblock_linux_mint_snapd
   prefs_dir = "/etc/apt/preferences.d"
   removed_any = false
@@ -1838,6 +1996,7 @@ def unblock_linux_mint_snapd
   true
 end
 
+# unblock and install snapd on linux mint
 def install_linux_mint_snapd(pms)
   return false unless pms[:apt]
 
@@ -1854,6 +2013,7 @@ def install_linux_mint_snapd(pms)
   pms[:snap]
 end
 
+# make sure snap is installed when supported
 def ensure_snap_installed(distro, pms, os_rel = {})
   if snap_installed?(pms)
     pms[:snap] = true
@@ -1917,6 +2077,7 @@ def do_common_utilities(distro, pms)
   run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "bash-completion")
 end
 
+# enable rpm fusion repos on fedora
 def do_enable_rpmfusion(distro, pms)
   unless distro == "fedora"
     say "  Not on Fedora ('#{distro}'); skipping RPM Fusion."
@@ -1940,6 +2101,7 @@ def do_enable_rpmfusion(distro, pms)
   run_retry(2, 5, "dnf", "install", "-y", free_url, nonfree_url)
 end
 
+# build yay from aur on arch linux
 def do_build_yay_arch(distro, pms)
   unless distro == "arch"
     say "  Not on Arch ('#{distro}'); skipping git/yay build."
@@ -1984,6 +2146,7 @@ def do_build_yay_arch(distro, pms)
   end
 end
 
+# list graphics devices found on the machine
 def detect_gpus
   gpus = []
   if which("lspci")
@@ -2043,6 +2206,7 @@ def classify_nvidia_gpu(gpu_line)
   end
 end
 
+# check if nvidia kernel module is loaded
 def nvidia_module_loaded?
   return true if File.directory?("/sys/module/nvidia")
   return true if File.readable?("/proc/modules") && File.read("/proc/modules").lines.any? { |l| l.start_with?("nvidia ") }
@@ -2050,6 +2214,7 @@ def nvidia_module_loaded?
   false
 end
 
+# check if an nvidia driver package is installed
 def nvidia_pkg_installed?(distro, pms)
   case distro
   when "debian"
@@ -2080,6 +2245,7 @@ def nvidia_pkg_installed?(distro, pms)
   end
 end
 
+# back up and write a system file as root
 def write_root_file(dest_path, content)
   backup_config_file(dest_path)
   dir_path = File.dirname(dest_path)
@@ -2092,6 +2258,7 @@ def write_root_file(dest_path, content)
   end
 end
 
+# check if nvidia dynamic power management is already set
 def nvreg_dpm_present?
   confs = Dir.exist?("/etc/modprobe.d") ? Dir.glob("/etc/modprobe.d/*.conf").sort : []
   confs.any? do |path|
@@ -2107,6 +2274,7 @@ def nvreg_dpm_present?
   end
 end
 
+# write nvidia sleep power setting to modprobe.d
 def configure_nvidia_gsp_sleep
   conf_path = "/etc/modprobe.d/nvidia-gsp.conf"
   if nvreg_dpm_present?
@@ -2120,6 +2288,7 @@ def configure_nvidia_gsp_sleep
   true
 end
 
+# check if ibt=off is already in bootloader config
 def ibt_off_present?
   grub_d = Dir.exist?("/etc/default/grub.d") ? Dir.glob("/etc/default/grub.d/*.cfg").sort : []
   grub_default = File.exist?("/etc/default/grub") ? ["/etc/default/grub"] : []
@@ -2139,6 +2308,7 @@ def ibt_off_present?
   end
 end
 
+# add ibt=off to grub or systemd-boot if needed
 def configure_bootloader_ibt_off
   flag = "ibt=off"
   if ibt_off_present?
@@ -2196,6 +2366,7 @@ def configure_bootloader_ibt_off
   updated_any
 end
 
+# check if coolbits is already set in xorg config
 def coolbits_enabled?
   files = []
   files << "/etc/X11/xorg.conf" if File.file?("/etc/X11/xorg.conf")
@@ -2216,6 +2387,7 @@ def coolbits_enabled?
   end
 end
 
+# enable coolbits on x11 sessions
 def configure_coolbits
   if wayland_session?
     say "  Wayland session detected; skipping Coolbits X11 configuration."
@@ -2243,6 +2415,7 @@ def configure_coolbits
   end
 end
 
+# check for supported nvidia hardware and hybrid setups
 def do_hybrid_nvidia_setup(distro, pms)
   gpus = detect_gpus
   if gpus.empty?
@@ -2343,6 +2516,7 @@ def do_hybrid_nvidia_setup(distro, pms)
   true
 end
 
+# read total ram size in bytes from /proc/meminfo
 def total_system_ram_bytes
   return nil unless File.readable?("/proc/meminfo")
 
@@ -2355,6 +2529,7 @@ def total_system_ram_bytes
   nil
 end
 
+# list active zram swap devices
 def zram_active_devices
   return [] unless File.readable?("/proc/swaps")
 
@@ -2369,6 +2544,7 @@ def zram_active_devices
   end
 end
 
+# check if zram tools or modules are available
 def zram_installed?
   return true if %w[zramctl zram-init zram-generator systemd-zram-setup].any? { |c| which(c) }
   return true if File.exist?("/etc/systemd/zram-generator.conf") || File.exist?("/etc/default/zram-config")
@@ -2379,6 +2555,7 @@ def zram_installed?
   !zram_active_devices.empty?
 end
 
+# check if zram already has a config or active device
 def zram_configured?
   %w[
     /etc/systemd/zram-generator.conf
@@ -2388,6 +2565,7 @@ def zram_configured?
   ].any? { |p| File.exist?(p) } || !zram_active_devices.empty?
 end
 
+# install zram generator or tools for the distro
 def install_zram_pkg(distro, pms)
   say "  Installing zram tooling..."
   case distro
@@ -2411,6 +2589,7 @@ def install_zram_pkg(distro, pms)
   end
 end
 
+# save zram size percentage in systemd-zram-generator.conf
 def write_zram_generator_percent(pct)
   conf_path = "/etc/systemd/zram-generator.conf"
   content = <<~ZRAM
@@ -2428,6 +2607,7 @@ def write_zram_generator_percent(pct)
   true
 end
 
+# check if running linux kernel is 5.8 or newer
 def kernel_at_least_5_8?
   rel = Etc.uname[:release].to_s
   match = rel.match(/\A(\d+)\.(\d+)/)
@@ -2438,11 +2618,13 @@ def kernel_at_least_5_8?
   (major > 5) || (major == 5 && minor >= 8)
 end
 
+# read current vm.swappiness setting
 def current_swappiness
   raw = File.read("/proc/sys/vm/swappiness").strip rescue ""
   raw.empty? ? nil : raw.to_i
 end
 
+# configure zram size and vm.swappiness interactively
 def do_zram_and_swappiness(distro, pms)
   ok = true
   mem_bytes = total_system_ram_bytes
@@ -2525,9 +2707,12 @@ def do_zram_and_swappiness(distro, pms)
   ok
 end
 
+# install homebrew quietly and add it to path if installation succeeds
 def do_install_homebrew(distro, pms)
   if brew_installed?(pms)
     pms[:brew] = true
+    brew_bin = resolve_brew_bin
+    configure_brew_path_in_shell_profile(brew_bin) if brew_bin
     say "  Homebrew is already installed."
     return true
   end
@@ -2558,21 +2743,22 @@ def do_install_homebrew(distro, pms)
     return false
   end
 
+  say "  Installing Homebrew quietly..."
   installer_url = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
-  cmd = "NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL #{installer_url.shellescape})\""
-  if run_retry(2, 5, cmd, interactive: true, mode: :human)
-    linuxbrew_bin = "/home/linuxbrew/.linuxbrew/bin"
-    if File.executable?(File.join(linuxbrew_bin, "brew"))
-      ENV["PATH"] = "#{linuxbrew_bin}:#{ENV.fetch('PATH', '')}"
-      say "  Add `eval \"$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)\"` to your shell profile if not already present."
-    end
-    pms[:brew] = brew_installed?(pms)
+  cmd = "NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL #{installer_url.shellescape})\" >/dev/null 2>&1"
+  if run_retry(2, 5, cmd, interactive: false, mode: :human) && brew_installed?(pms)
+    pms[:brew] = true
+    brew_bin = resolve_brew_bin
+    configure_brew_path_in_shell_profile(brew_bin) if brew_bin
+    say "  Homebrew installed."
     true
   else
+    warn_say "  Homebrew installation did not complete."
     false
   end
 end
 
+# install flatpak for the current distro
 def do_install_flatpak(distro, pms)
   if flatpak_installed?(pms)
     pms[:flatpak] = true
@@ -2606,6 +2792,7 @@ def do_install_flatpak(distro, pms)
   true
 end
 
+# add the flathub flatpak repo if missing
 def do_setup_flathub(pms)
   unless flatpak_installed?(pms)
     warn_say "  Flatpak is not installed; skipping Flathub setup."
@@ -2616,6 +2803,7 @@ def do_setup_flathub(pms)
   run_retry(2, 3, "flatpak", "remote-add", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo", mode: :human)
 end
 
+# update system packages for debian, arch, or fedora
 def do_pkg_updates(distro, pms, is_mint = false)
   case distro
   when "debian"
@@ -2670,6 +2858,7 @@ def do_pkg_updates(distro, pms, is_mint = false)
   end
 end
 
+# remove unused orphan packages
 def do_remove_orphans(distro, pms)
   case distro
   when "arch"
@@ -2696,6 +2885,7 @@ def do_remove_orphans(distro, pms)
   end
 end
 
+# update and clean up homebrew packages if installed
 def do_brew_updates(pms)
   unless brew_installed?(pms)
     say "  Homebrew not installed."
@@ -2714,6 +2904,7 @@ def do_brew_updates(pms)
     run_human_logged(brew_bin, "autoremove")
 end
 
+# update flatpak apps, repair user repo, and clean unused runtimes
 def do_flatpak(pms)
   unless flatpak_installed?(pms)
     say "  Flatpak not installed."
@@ -2727,6 +2918,7 @@ def do_flatpak(pms)
      run_human_logged("flatpak", "uninstall", "--unused", "-y", "--noninteractive"))
 end
 
+# refresh snaps and remove old disabled revisions
 def do_snap(distro, pms, os_rel = {})
   unless ensure_snap_installed(distro, pms, os_rel)
     say "  Snap not installed; skipping snap refresh."
@@ -2746,6 +2938,7 @@ def do_snap(distro, pms, os_rel = {})
   ok
 end
 
+# pull updates for git folders inside ~/build
 def do_git_repos_update(distro = "other", pms = {})
   unless install_git_for_distro(distro, pms)
     warn_say "  Git unavailable; skipping ~/build repositories."
@@ -2782,6 +2975,7 @@ def do_git_repos_update(distro = "other", pms = {})
   all_ok
 end
 
+# clean old package files and caches
 def do_cache_cleanup(distro, pms)
   ok = case distro
        when "debian"
@@ -2823,6 +3017,7 @@ def do_cache_cleanup(distro, pms)
   ok
 end
 
+# refresh shared library cache
 def do_ldconfig
   if which("ldconfig")
     run_priv_logged("ldconfig")
@@ -2832,7 +3027,7 @@ def do_ldconfig
   end
 end
 
-# use saved time stamps instead of file read time
+# rebuild initramfs if needed (once per 24 hours)
 def do_initramfs
   if which("update-initramfs")
     if stamp_stale?("initramfs")
@@ -2868,16 +3063,23 @@ def do_initramfs
   end
 end
 
+# install kernel headers
 def do_kernel_modules(distro, pms)
   install_headers(distro, pms)
 end
 
+# set up virtualbox; only run vboxconfig/vboxdrv for upstream installs or when scripts exist
 def do_vbox_setup(distro, pms, os_rel)
-  install_ok, installed_now = maybe_install_vbox(distro, pms, os_rel)
+  install_ok, installed_now, install_source = maybe_install_vbox(distro, pms, os_rel)
   return false unless install_ok || vbox_present?(distro, pms)
 
   unless vbox_present?(distro, pms)
     say "  VirtualBox not installed; skipping module setup."
+    return true
+  end
+
+  if install_source == :distro
+    say "  Distro VirtualBox package installed; skipping vboxconfig/vboxdrv module build."
     return true
   end
 
@@ -2893,12 +3095,14 @@ def do_vbox_setup(distro, pms, os_rel)
   end
 
   group_ok = add_user_to_vboxusers
-  cfg_ok = run_vboxconfig_cmd(force: installed_now)
-  mod_ok = load_vboxdrv_module
+  has_vbox_script = File.executable?("/sbin/vboxconfig") || which("vboxconfig") || File.executable?("/usr/lib/virtualbox/vboxdrv.sh")
+  cfg_ok = has_vbox_script ? run_vboxconfig_cmd(force: installed_now) : true
+  mod_ok = has_vbox_script ? load_vboxdrv_module : true
 
   group_ok && cfg_ok && mod_ok
 end
 
+# back up and regenerate grub config if available
 def do_bootloader
   backup_config_file("/etc/default/grub")
   backup_config_file("/boot/grub/grub.cfg")
@@ -2915,6 +3119,7 @@ def do_bootloader
   end
 end
 
+# rotate logs and shrink systemd journal
 def do_logs(distro, pms)
   ok = true
   if need_cmd("logrotate", distro, pms) && File.exist?("/etc/logrotate.conf")
@@ -2929,6 +3134,7 @@ def do_logs(distro, pms)
   ok
 end
 
+# clear old thumbnail cache files
 def do_thumbnail_cleanup
   home = caller_home_dir.to_s
   if home.empty?
@@ -2948,6 +3154,7 @@ rescue StandardError => e
   false
 end
 
+# sort and deduplicate ~/.bash_history after backing it up
 def do_bash_history_sort
   home = caller_home_dir.to_s
   if home.empty?
@@ -2971,6 +3178,7 @@ def do_bash_history_sort
   run_human_logged("/bin/sh", "-c", cmd)
 end
 
+# run fstrim on supported filesystems
 def do_filesystem_trim(distro, pms)
   if need_cmd("fstrim", distro, pms)
     run_priv_logged("fstrim", "-av") || run_priv_logged("fstrim", "/")
@@ -2980,6 +3188,7 @@ def do_filesystem_trim(distro, pms)
   end
 end
 
+# flush disk buffers and drop kernel page/slab caches
 def do_drop_caches
   drop_path = "/proc/sys/vm/drop_caches"
   unless File.exist?(drop_path)
@@ -3004,6 +3213,7 @@ def build_menu_rows(steps)
   rows
 end
 
+# interactive curses checklist menu
 def select_steps_curses(steps)
   selected = steps.map { |st| st[:default_selected] == true }
   rows = build_menu_rows(steps)
@@ -3123,6 +3333,7 @@ ensure
   Curses.close_screen if HAS_CURSES && !Curses.closed?
 end
 
+# plain text menu fallback when curses is not available
 def select_steps_fallback(steps)
   unless File.readable?("/dev/tty")
     warn_say "No TTY available; running default routine steps."
@@ -3160,6 +3371,7 @@ def select_steps_fallback(steps)
   end
 end
 
+# pick which steps to run based on flags or menu choice
 def select_steps(steps, routine_cat)
   if CLI_OPTS[:auto_section_a]
     say "Flag -u passed; running all #{routine_cat} steps automatically."
@@ -3173,6 +3385,7 @@ def select_steps(steps, routine_cat)
   end
 end
 
+# run one maintenance or setup step and record pass/fail
 def run_single_step(entry, results)
   st = entry[:step]
   idx = entry[:index]
@@ -3201,6 +3414,7 @@ def run_single_step(entry, results)
   ok
 end
 
+# run a group of steps at the same time
 def run_concurrent_group(entries, results)
   say "\n==> Running #{entries.map { |e| e[:step][:title] }.join(', ')} concurrently..."
   threads = entries.map do |entry|
@@ -3209,9 +3423,11 @@ def run_concurrent_group(entries, results)
   threads.each(&:join)
 end
 
+# check cpu architecture (x86_64 only)
 arch = Etc.uname[:machine] || RbConfig::CONFIG["host_cpu"] || "unknown"
 abort "Unsupported arch '#{arch}' (x86_64 only)." unless arch == "x86_64"
 
+# detect os details and installed package managers
 os_rel = read_os_release
 distro = detect_distro(os_rel)
 is_mint = linux_mint?(os_rel)
@@ -3306,6 +3522,7 @@ chosen_entries.each do |entry|
 end
 flush_threaded.call
 
+# print final summary table
 say "\n================ Summary ================"
 all_steps.each_with_index do |st, idx|
   status_mark = case results[idx]
