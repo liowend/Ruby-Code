@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.12.40"
+SCRIPT_REVISION = "2026.12.12.43"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -1105,22 +1105,38 @@ def verbose_cmd_args(cmd)
 
   head = File.basename(args[0])
   case head
-  when "apt-get", "dnf"
+  when "apt-get"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "pacman", "yay", "paru", "brew", "snap", "dracut"
+  when "dnf"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "pacman"
     args.include?("--verbose") ? args : args + ["--verbose"]
-  when "flatpak", "logrotate", "fstrim"
+  when "yay", "paru"
+    args.include?("--verbose") ? args : args + ["--verbose"]
+  when "brew"
+    args.include?("--verbose") || args.include?("-v") ? args : args + ["--verbose"]
+  when "flatpak"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "snap"
+    args.include?("--verbose") ? args : args + ["--verbose"]
   when "git"
     if args[1] == "pull" || args[1] == "clone"
       args.include?("-v") || args.include?("--verbose") ? args : args + ["--verbose"]
     else
       args
     end
-  when "curl", "wget"
+  when "curl"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "wget"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "logrotate"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "fstrim"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
   when "ldconfig"
     args.include?("-v") ? args : args + ["-v"]
+  when "dracut"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["--verbose"]
   else
     args
   end
@@ -1223,29 +1239,6 @@ def run_priv_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_
     run_interactive_logged(*actual, chdir: chdir, log_path: log_path)
   else
     run_quiet_logged(*actual, chdir: chdir, log_path: log_path)
-  end
-end
-
-# retry a command a few times if it fails
-def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv)
-  1.upto(tries) do |n|
-    ok = case mode
-         when :human
-           run_human_logged(*cmd, chdir: chdir, interactive: interactive)
-         when :plain
-           interactive ? run_interactive_logged(*cmd, chdir: chdir) : run_quiet_logged(*cmd, chdir: chdir)
-         else
-           run_priv_logged(*cmd, chdir: chdir, interactive: interactive)
-         end
-    return true if ok
-
-    if n == tries
-      warn_say "  Failed after #{tries} tries: #{cmd.is_a?(Array) ? cmd.join(' ') : cmd}"
-      return false
-    end
-
-    say "  Retry #{n}/#{tries} in #{wait_sec}s..."
-    sleep wait_sec
   end
 end
 
@@ -1400,6 +1393,7 @@ PKG_MAP = {
   ["debian", "logrotate"] => "logrotate",
   ["debian", "fstrim"] => "util-linux",
   ["debian", "smartctl"] => "smartmontools",
+  ["debian", "nvme"] => "nvme-cli",
   ["debian", "e4defrag"] => "e2fsprogs",
   ["debian", "debugfs"] => "e2fsprogs",
   ["debian", "ntfsfix"] => "ntfs-3g",
@@ -1425,6 +1419,7 @@ PKG_MAP = {
   ["arch", "logrotate"] => "logrotate",
   ["arch", "fstrim"] => "util-linux",
   ["arch", "smartctl"] => "smartmontools",
+  ["arch", "nvme"] => "nvme-cli",
   ["arch", "e4defrag"] => "e2fsprogs",
   ["arch", "debugfs"] => "e2fsprogs",
   ["arch", "ntfsfix"] => "ntfs-3g",
@@ -1450,6 +1445,7 @@ PKG_MAP = {
   ["fedora", "logrotate"] => "logrotate",
   ["fedora", "fstrim"] => "util-linux",
   ["fedora", "smartctl"] => "smartmontools",
+  ["fedora", "nvme"] => "nvme-cli",
   ["fedora", "e4defrag"] => "e2fsprogs",
   ["fedora", "debugfs"] => "e2fsprogs",
   ["fedora", "ntfsfix"] => "ntfs-3g",
@@ -1509,6 +1505,30 @@ FS_PKG_MAP = {
   }
 }.freeze
 
+# check whether a distro package is already installed
+def pkg_installed_for_distro?(pkg, distro, pms)
+  return false if pkg.to_s.strip.empty?
+
+  case distro
+  when "debian"
+    return false unless pms[:dpkg]
+
+    system("dpkg", "-s", pkg, out: File::NULL, err: File::NULL)
+  when "arch"
+    return false unless pms[:pacman]
+
+    system("pacman", "-Qq", pkg, out: File::NULL, err: File::NULL)
+  when "fedora"
+    return false unless which("rpm")
+
+    system("rpm", "-q", pkg, out: File::NULL, err: File::NULL)
+  else
+    false
+  end
+rescue StandardError
+  false
+end
+
 # install a small helper tool if it is missing
 def need_cmd(cmd, distro, pms)
   return true if which(cmd)
@@ -1521,6 +1541,10 @@ def need_cmd(cmd, distro, pms)
   end
 
   INSTALLED_CMDS[[distro, cmd]] = true
+  if pkg_installed_for_distro?(pkg, distro, pms)
+    return which(cmd)
+  end
+
   say "  Installing missing '#{cmd}' via #{pkg}..."
   ok = case distro
        when "debian"
@@ -1565,8 +1589,11 @@ def ensure_python_available(distro, pms)
     return [py_cmd, pip_cmd]
   end
 
-  say "  Installing Python/pip dependencies (#{pkgs.join(', ')}) for '#{distro}'..."
-  install_distro_packages(pkgs, distro, pms)
+  missing_pkgs = pkgs.reject { |pkg| pkg_installed_for_distro?(pkg, distro, pms) }
+  return [py_cmd, pip_cmd] if missing_pkgs.empty?
+
+  say "  Installing Python/pip dependencies (#{missing_pkgs.join(', ')}) for '#{distro}'..."
+  install_distro_packages(missing_pkgs, distro, pms)
   [%w[python3 python].find { |c| which(c) }, %w[pip3 pip].find { |c| which(c) }]
 end
 
@@ -1590,7 +1617,30 @@ def install_git_for_distro(distro, pms)
   ok && which("git")
 end
 
-# block device discovery & SSD check
+# retry a command a few times if it fails
+def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv)
+  1.upto(tries) do |n|
+    ok = case mode
+         when :human
+           run_human_logged(*cmd, chdir: chdir, interactive: interactive)
+         when :plain
+           interactive ? run_interactive_logged(*cmd, chdir: chdir) : run_quiet_logged(*cmd, chdir: chdir)
+         else
+           run_priv_logged(*cmd, chdir: chdir, interactive: interactive)
+         end
+    return true if ok
+
+    if n == tries
+      warn_say "  Failed after #{tries} tries: #{cmd.is_a?(Array) ? cmd.join(' ') : cmd}"
+      return false
+    end
+
+    say "  Retry #{n}/#{tries} in #{wait_sec}s..."
+    sleep wait_sec
+  end
+end
+
+# block device discovery, accurate lsblk parsing, and SSD check
 def discover_block_devices
   mounts_by_dev = {}
   if File.readable?("/proc/mounts")
@@ -1610,18 +1660,67 @@ def discover_block_devices
 
   entries = []
   if which("lsblk")
-    out, st = Open3.capture2("lsblk", "-pnro", "NAME,TYPE,FSTYPE,MOUNTPOINT,SIZE,RM", err: File::NULL)
+    json_out, json_st = Open3.capture2("lsblk", "-prJ", err: File::NULL)
+    if json_st.success? && !json_out.to_s.strip.empty?
+      flatten_lsblk_json = lambda do |node|
+        return unless node.is_a?(Hash)
+
+        dev = node["name"].to_s
+        dev_type = node["type"].to_s
+        fstype = node["fstype"].to_s
+        mps = Array(node["mountpoints"]).compact.map(&:to_s).reject(&:empty?)
+        mp = mps.first.to_s
+        if mp.empty? && node["mountpoint"]
+          mp = node["mountpoint"].to_s
+        end
+        size = node["size"].to_s
+        rm = node["rm"].to_s
+
+        if fstype.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
+          fstype = mounts_by_dev[dev].first[:fstype].to_s
+        end
+        if mp.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
+          mp = mounts_by_dev[dev].first[:mountpoint].to_s
+        end
+
+        unless dev.empty?
+          entries << {
+            device: dev,
+            type: dev_type,
+            fstype: fstype,
+            mountpoint: mp,
+            mounted: !mp.empty?,
+            size: size,
+            removable: rm == "true" || rm == "1"
+          }
+        end
+
+        Array(node["children"]).each { |ch| flatten_lsblk_json.call(ch) }
+      end
+
+      begin
+        parsed = JSON.parse(json_out)
+        Array(parsed["blockdevices"]).each { |bd| flatten_lsblk_json.call(bd) }
+        return entries unless entries.empty?
+      rescue JSON::ParserError
+        # fall back to raw line output below
+      end
+    end
+
+    out, st = Open3.capture2("lsblk", "-pr", err: File::NULL)
     if st.success?
       out.lines.each do |line|
-        cols = line.strip.split(/\s+/, 6)
-        next if cols.empty?
+        m = line.match(/\ANAME="([^"]*)".*?\bTYPE="([^"]*)".*?(?:\bFSTYPE="([^"]*)")?.*?(?:\bMOUNTPOINT="([^"]*)")?.*?(?:\bSIZE="([^"]*)")?.*?(?:\bRM="([^"]*)")?/)
+        next unless m
 
-        dev = cols[0].to_s
-        dev_type = cols[1].to_s
-        fstype = cols[2].to_s
-        mp = cols[3].to_s
-        size = cols[4].to_s
-        rm = cols[5].to_s
+        dev = m[1].to_s
+        next if dev.empty?
+
+        dev_type = m[2].to_s
+        fstype = m[3].to_s
+        mp = m[4].to_s
+        size = m[5].to_s
+        rm = m[6].to_s
 
         if fstype.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
           fstype = mounts_by_dev[dev].first[:fstype].to_s
@@ -1678,10 +1777,17 @@ rescue StandardError
   true
 end
 
+NON_FS_TOKENS = %w[
+  swap squashfs tmpfs devtmpfs proc sysfs cgroup2 overlay
+  crypto_luks lvm2_member iso9660 udf
+].freeze
+
 def detected_filesystem_types(devices = discover_block_devices)
   devices.filter_map do |d|
     ft = d[:fstype].to_s.strip.downcase
-    next if ft.empty? || %w[swap squashfs tmpfs devtmpfs proc sysfs cgroup2 overlay].include?(ft)
+    next if ft.empty?
+    next if ft.match?(/\A\d+(?:\.\d+)?[kmgtpe]i?b?\z/i)
+    next if NON_FS_TOKENS.include?(ft)
 
     ft
   end.uniq.sort
@@ -1694,15 +1800,21 @@ def maybe_install_detected_fs_packages(distro, pms)
   return true if fs_types.empty?
 
   per_distro_map = FS_PKG_MAP[distro] || {}
-  needed_pkgs = fs_types.flat_map { |ft| per_distro_map[ft] || [] }.uniq
-  needed_pkgs << "smartmontools" unless which("smartctl")
-  needed_pkgs = needed_pkgs.uniq
-  return true if needed_pkgs.empty?
+  candidate_pkgs = fs_types.flat_map { |ft| per_distro_map[ft] || [] }
+  candidate_pkgs << "smartmontools" unless which("smartctl")
+  missing_pkgs = candidate_pkgs.map(&:to_s).map(&:strip).reject(&:empty?).uniq.reject do |pkg|
+    pkg_installed_for_distro?(pkg, distro, pms)
+  end
 
-  ans = ask_tty("Install filesystem/disk packages for detected types (#{needed_pkgs.join(', ')})? [y/N]: ")&.strip&.downcase
+  if missing_pkgs.empty?
+    say "  All relevant filesystem/disk packages are already installed."
+    return true
+  end
+
+  ans = ask_tty("Install missing filesystem/disk packages (#{missing_pkgs.join(', ')})? [y/N]: ")&.strip&.downcase
   return true unless %w[y yes].include?(ans)
 
-  install_distro_packages(needed_pkgs, distro, pms)
+  install_distro_packages(missing_pkgs, distro, pms)
 end
 
 # curses drive/target picker with tty fallback
@@ -1840,16 +1952,45 @@ end
 # disk actions
 def do_smart_readouts(distro, pms)
   maybe_install_detected_fs_packages(distro, pms)
-  return false unless need_cmd("smartctl", distro, pms)
+  has_smartctl = need_cmd("smartctl", distro, pms)
 
   drives = discover_block_devices.select { |d| d[:type] == "disk" }
   chosen = select_disk_targets(drives, title: "SMART Readouts - Select Drives", hint: "Physical disks")
   return true if chosen.empty?
 
+  has_nvme_selected = chosen.any? { |drv| base_block_device_name(drv[:device]).to_s.start_with?("nvme") }
+  if has_nvme_selected && !which("nvme")
+    need_cmd("nvme", distro, pms)
+  end
+
   all_ok = true
   chosen.each do |drv|
-    say "  === SMART readout for #{drv[:device]} ==="
-    all_ok = false unless run_priv_logged("smartctl", "-H", "-A", drv[:device]) || run_priv_logged("smartctl", "-a", drv[:device])
+    dev = drv[:device]
+    say "  === SMART readout for #{dev} ==="
+    is_nvme = base_block_device_name(dev).to_s.start_with?("nvme")
+
+    ok = if has_smartctl
+           if is_nvme
+             run_priv_logged("smartctl", "-d", "nvme", "-H", "-A", dev) ||
+               run_priv_logged("smartctl", "-d", "nvme", "-a", dev) ||
+               run_priv_logged("smartctl", "-H", "-A", dev) ||
+               run_priv_logged("smartctl", "-a", dev)
+           else
+             run_priv_logged("smartctl", "-H", "-A", dev) ||
+               run_priv_logged("smartctl", "-a", dev)
+           end
+         else
+           false
+         end
+
+    if !ok && is_nvme && which("nvme")
+      ok = run_priv_logged("nvme", "smart-log", dev)
+    end
+
+    unless ok
+      warn_say "  SMART/NVMe readout failed or unavailable for #{dev}."
+      all_ok = false
+    end
   end
   all_ok
 end
