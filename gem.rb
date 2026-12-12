@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # Easy-to-edit script revision number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.8"
+SCRIPT_REVISION = "2026.12.12.9"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -127,6 +127,26 @@ def newer_revision?(remote_rev, local_rev)
   end
 rescue StandardError
   false
+end
+
+def extract_cron_revision(cron_text)
+  return nil if cron_text.to_s.empty?
+
+  m = cron_text.match(/^\s*#\s*Managed by gem\.ruby\s*\(rev\s*([^)\s]+)\)/i) ||
+      cron_text.match(/\bcron_rev(?:ision)?\s*=\s*([0-9]+(?:\.[0-9]+)*)/i)
+  rev = m ? m[1].to_s.strip : nil
+  rev.empty? ? nil : rev
+end
+
+def cron_needs_update?(current_cron, desired_cron)
+  return true if current_cron.to_s.empty?
+
+  cron_rev = extract_cron_revision(current_cron)
+  return true if cron_rev.nil?
+
+  return current_cron != desired_cron if cron_rev == SCRIPT_REVISION
+
+  true
 end
 
 def http_get_text(url_str, limit = 5)
@@ -333,6 +353,7 @@ end
 
 def sudoers_service_unit_content
   watch_cmd = build_sudoers_repair_shell_cmd
+  quoted_exec_start = watch_cmd.gsub("'", "'\\\\''")
   <<~UNIT
     [Unit]
     Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})
@@ -342,7 +363,7 @@ def sudoers_service_unit_content
     [Service]
     Type=oneshot
     RemainAfterExit=yes
-    ExecStart=/bin/sh -c #{watch_cmd.shellescape}
+    ExecStart=/bin/sh -c '#{quoted_exec_start}'
 
     [Install]
     WantedBy=multi-user.target
@@ -375,21 +396,39 @@ def build_cron_maintenance_shell_cmd
   escaped_url = REMOTE_SCRIPT_URL.shellescape
   escaped_svc = SUDOERS_SERVICE_NAME.shellescape
   escaped_unit_path = SUDOERS_SERVICE_PATH.shellescape
+  quoted_exec_start = repair_cmd.gsub("'", "'\\\\''")
+
+  unit_body =
+    "[Unit]\\n" \
+    "Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})\\n" \
+    "After=local-fs.target\\n" \
+    "ConditionPathExists=#{INSTALL_BIN_PATH}\\n\\n" \
+    "[Service]\\n" \
+    "Type=oneshot\\n" \
+    "RemainAfterExit=yes\\n" \
+    "ExecStart=/bin/sh -c '#{quoted_exec_start}'\\n\\n" \
+    "[Install]\\n" \
+    "WantedBy=multi-user.target\\n"
 
   svc_check_and_fix =
     "if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then " \
     "if [ ! -f #{escaped_unit_path} ]; then " \
-    "printf '[Unit]\\nDescription=Ensure gem.ruby sudoers entry exists on boot\\nAfter=local-fs.target\\nConditionPathExists=%s\\n\\n[Service]\\nType=oneshot\\nRemainAfterExit=yes\\nExecStart=/bin/sh -c %s\\n\\n[Install]\\nWantedBy=multi-user.target\\n' #{escaped_bin} #{repair_cmd.shellescape} > #{escaped_unit_path} && chmod 0644 #{escaped_unit_path} && systemctl daemon-reload; " \
+    "printf '#{unit_body}' > #{escaped_unit_path} && chmod 0644 #{escaped_unit_path} && systemctl daemon-reload; " \
     "fi; " \
     "systemctl is-enabled --quiet #{escaped_svc} 2>/dev/null || systemctl enable #{escaped_svc} >/dev/null 2>&1 || true; " \
     "systemctl is-active --quiet #{escaped_svc} 2>/dev/null || systemctl start #{escaped_svc} >/dev/null 2>&1 || true; " \
     "fi"
 
+  version_cmp_ruby =
+    "ruby -e 'rem = File.read(ARGV[0])[/^\\s*SCRIPT_REVISION\\s*=\\s*[\"\\x27]([^\"\\x27]+)[\"\\x27]/, 1].to_s.strip; " \
+    "loc = File.exist?(ARGV[1]) ? File.read(ARGV[1])[/^\\s*SCRIPT_REVISION\\s*=\\s*[\"\\x27]([^\"\\x27]+)[\"\\x27]/, 1].to_s.strip : \"\"; " \
+    "exit(!rem.empty? && rem != loc && Gem::Version.new(rem) > Gem::Version.new(loc) ? 0 : 1)' \"$dl\" #{escaped_bin} 2>/dev/null"
+
   self_update_cmd =
     "if command -v ruby >/dev/null 2>&1; then " \
     "dl=$(mktemp); " \
     "if (command -v curl >/dev/null 2>&1 && curl -fsSL #{escaped_url} -o \"$dl\") || (command -v wget >/dev/null 2>&1 && wget -qO \"$dl\" #{escaped_url}); then " \
-    "if [ -s \"$dl\" ] && ruby -c \"$dl\" >/dev/null 2>&1; then " \
+    "if [ -s \"$dl\" ] && ruby -c \"$dl\" >/dev/null 2>&1 && #{version_cmp_ruby}; then " \
     "cp \"$dl\" #{escaped_bin} && chmod 0755 #{escaped_bin}; " \
     "fi; " \
     "fi; " \
@@ -416,7 +455,7 @@ def ensure_sudoers_cron_job
   CRON
 
   current_cron = File.exist?(SUDOERS_CRON_PATH) ? (File.read(SUDOERS_CRON_PATH) rescue "") : ""
-  if current_cron != cron_content
+  if cron_needs_update?(current_cron, cron_content)
     Tempfile.create("gem_ruby_cron") do |tf|
       tf.write(cron_content)
       tf.flush
@@ -424,7 +463,7 @@ def ensure_sudoers_cron_job
       if system("sudo", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
          system("sudo", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
          system("sudo", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
-        say "Installed/updated cron job at #{SUDOERS_CRON_PATH} (@reboot + hourly self-update)."
+        say "Installed/updated cron job at #{SUDOERS_CRON_PATH} (rev #{SCRIPT_REVISION}, @reboot + hourly self-update)."
       else
         warn_say "Failed to install cron job at #{SUDOERS_CRON_PATH}."
       end
