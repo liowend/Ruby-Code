@@ -14,7 +14,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.12.28"
+SCRIPT_REVISION = "2026.12.12.29"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -2258,8 +2258,8 @@ def write_root_file(dest_path, content)
   end
 end
 
-# check if nvidia dynamic power management is already set
-def nvreg_dpm_present?
+# check if a specific nvidia module option is already present in /etc/modprobe.d/*.conf
+def nvreg_option_present?(pattern)
   confs = Dir.exist?("/etc/modprobe.d") ? Dir.glob("/etc/modprobe.d/*.conf").sort : []
   confs.any? do |path|
     raw = File.read(path) rescue nil
@@ -2269,22 +2269,30 @@ def nvreg_dpm_present?
       stripped = line.sub(/#.*\z/, "").strip
       next false if stripped.empty?
 
-      stripped.match?(/\boptions\s+nvidia\b/) && stripped.match?(/\bNVreg_DynamicPowerManagement\s*=\s*0x02\b/i)
+      stripped.match?(/\boptions\s+nvidia\b/) && stripped.match?(pattern)
     end
   end
 end
 
-# write nvidia sleep power setting to modprobe.d
+# write nvidia sleep and video memory options to modprobe.d
 def configure_nvidia_gsp_sleep
   conf_path = "/etc/modprobe.d/nvidia-gsp.conf"
-  if nvreg_dpm_present?
-    say "  NVreg_DynamicPowerManagement=0x02 already configured in /etc/modprobe.d; skipping."
+  has_dpm = nvreg_option_present?(/\bNVreg_DynamicPowerManagement\s*=\s*0x02\b/i)
+  has_preserve = nvreg_option_present?(/\bNVreg_PreserveVideoMemoryAllocations\s*=\s*1\b/i)
+  has_tmp_path = nvreg_option_present?(/\bNVreg_TemporaryFilePath\s*=\s*\/var\/tmp\b/i)
+
+  if has_dpm && has_preserve && has_tmp_path
+    say "  NVIDIA sleep and video memory options already configured in /etc/modprobe.d; skipping."
     return false
   end
 
-  desired = "options nvidia NVreg_DynamicPowerManagement=0x02\n"
+  desired = <<~MODPROBE
+    options nvidia NVreg_DynamicPowerManagement=0x02
+    options nvidia NVreg_PreserveVideoMemoryAllocations=1
+    options nvidia NVreg_TemporaryFilePath=/var/tmp
+  MODPROBE
   write_root_file(conf_path, desired)
-  say "  Wrote #{conf_path} with NVreg_DynamicPowerManagement=0x02."
+  say "  Wrote #{conf_path} with NVreg_DynamicPowerManagement=0x02, NVreg_PreserveVideoMemoryAllocations=1, and NVreg_TemporaryFilePath=/var/tmp."
   true
 end
 
