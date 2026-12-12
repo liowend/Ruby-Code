@@ -283,6 +283,18 @@ def sudoers_rule_content
   "#{lines.join("\n")}\n"
 end
 
+def sudoers_valid_file?(path)
+  return false unless path && File.readable?(path)
+
+  visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
+  return true unless File.executable?(visudo_bin)
+
+  _, st = Open3.capture2e("sudo", visudo_bin, "-c", "-f", path)
+  st.success?
+rescue StandardError
+  false
+end
+
 def sudoers_entry_present?
   return false unless File.readable?(SUDOERS_PATH)
 
@@ -292,6 +304,17 @@ def sudoers_entry_present?
   end
 rescue StandardError
   false
+end
+
+def sudoers_needs_update?(desired)
+  return true unless File.exist?(SUDOERS_PATH) && File.readable?(SUDOERS_PATH)
+  return true unless sudoers_entry_present?
+  return true unless sudoers_valid_file?(SUDOERS_PATH)
+
+  current = File.read(SUDOERS_PATH)
+  current != desired
+rescue StandardError
+  true
 end
 
 def write_validated_sudoers_file(raw_content)
@@ -339,13 +362,12 @@ def ensure_service_user_and_sudoers
   end
 
   desired = sudoers_rule_content
-  current = File.readable?(SUDOERS_PATH) ? (File.read(SUDOERS_PATH) rescue "") : ""
-  if !sudoers_entry_present? || current != desired
-    if write_validated_sudoers_file(desired)
-      say "Installed/updated passwordless sudoers rule at #{SUDOERS_PATH}."
-    else
-      warn_say "Failed to install or validate #{SUDOERS_PATH}."
-    end
+  return unless sudoers_needs_update?(desired)
+
+  if write_validated_sudoers_file(desired)
+    say "Installed/updated passwordless sudoers rule at #{SUDOERS_PATH}."
+  else
+    warn_say "Failed to install or validate #{SUDOERS_PATH}."
   end
 rescue StandardError => e
   warn_say "User/sudoers setup error: #{e.message}"
