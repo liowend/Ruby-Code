@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.12.46"
+SCRIPT_REVISION = "2026.12.13.47"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -793,10 +793,13 @@ def build_cron_maintenance_shell_cmd
     "fi; " \
     "fi"
 
-  version_cmp_ruby =
-    "ruby -e 'rem = File.read(ARGV[0])[/^\\s*SCRIPT_REVISION\\s*=\\s*[\"\\x27]([^\"\\x27]+)[\"\\x27]/, 1].to_s.strip; " \
-    "loc = File.exist?(ARGV[1]) ? File.read(ARGV[1])[/^\\s*SCRIPT_REVISION\\s*=\\s*[\"\\x27]([^\"\\x27]+)[\"\\x27]/, 1].to_s.strip : \"\"; " \
-    "exit(!rem.empty? && rem != loc && Gem::Version.new(rem) > Gem::Version.new(loc) ? 0 : 1)' \"$dl\" #{escaped_bin} 2>/dev/null"
+  ruby_cmp_script = <<~'RB'.tr("\n", " ")
+    rem = File.read(ARGV[0])[/^\s*SCRIPT_REVISION\s*=\s*["']([^"']+)["']/, 1].to_s.strip;
+    loc = File.exist?(ARGV[1]) ? File.read(ARGV[1])[/^\s*SCRIPT_REVISION\s*=\s*["']([^"']+)["']/, 1].to_s.strip : "";
+    exit(!rem.empty? && rem != loc && Gem::Version.new(rem) > Gem::Version.new(loc) ? 0 : 1)
+  RB
+
+  version_cmp_ruby = "ruby -e #{ruby_cmp_script.strip.shellescape} \"$dl\" #{escaped_bin} 2>/dev/null"
 
   self_update_cmd =
     "if command -v ruby >/dev/null 2>&1; then " \
@@ -1311,6 +1314,7 @@ def select_one_curses(options, title:, hint: "j/k or Up/Down: move | Enter: sele
   Curses.cbreak
   Curses.noecho
   Curses.curs_set(0)
+  Curses.stdscr.keypad(true)
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -1843,6 +1847,17 @@ NON_FS_TOKENS = %w[
   crypto_luks lvm2_member iso9660 udf
 ].freeze
 
+EXCLUDED_WIPE_MOUNTPOINTS = %w[/boot /boot/efi /efi].freeze
+
+def safe_user_data_mountpoint?(mp)
+  s = mp.to_s.strip
+  return false if s.empty?
+  return false if EXCLUDED_WIPE_MOUNTPOINTS.include?(s)
+  return false if s.start_with?("/snap/", "/run/", "/sys/", "/proc/", "/dev/")
+
+  true
+end
+
 def detected_filesystem_types(devices = discover_block_devices)
   devices.filter_map do |d|
     ft = d[:fstype].to_s.strip.downcase
@@ -1894,6 +1909,7 @@ def select_disk_targets_curses(candidates, title:, hint:)
   Curses.cbreak
   Curses.noecho
   Curses.curs_set(0)
+  Curses.stdscr.keypad(true)
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2015,7 +2031,7 @@ def do_smart_readouts(distro, pms)
   maybe_install_detected_fs_packages(distro, pms)
   has_smartctl = need_cmd("smartctl", distro, pms)
 
-  drives = discover_block_devices.select { |d| d[:type] == "disk" }
+  drives = discover_block_devices.select { |d| d[:type] == "disk" && !d[:device].start_with?("/dev/loop", "/dev/zram", "/dev/ram") }
   chosen = select_disk_targets(drives, title: "SMART Readouts - Select Drives", hint: "Physical disks")
   return true if chosen.empty?
 
@@ -2060,7 +2076,9 @@ def do_ext4_defrag(distro, pms)
   maybe_install_detected_fs_packages(distro, pms)
   return false unless need_cmd("e4defrag", distro, pms)
 
-  targets = discover_block_devices.select { |d| d[:mounted] && d[:fstype].to_s.downcase == "ext4" && !d[:mountpoint].to_s.empty? }
+  targets = discover_block_devices.select do |d|
+    d[:mounted] && d[:fstype].to_s.downcase == "ext4" && safe_user_data_mountpoint?(d[:mountpoint])
+  end
   chosen = select_disk_targets(targets, title: "ext4 Defragmentation - Mounted ext4 Volumes Only", hint: "Mounted ext4")
   return true if chosen.empty?
 
@@ -2099,6 +2117,7 @@ def select_erasure_method_curses(modes = ERASURE_MODES, ssd_warning: false)
   Curses.cbreak
   Curses.noecho
   Curses.curs_set(0)
+  Curses.stdscr.keypad(true)
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2166,6 +2185,7 @@ ensure
   Curses.close_screen if HAS_CURSES && !Curses.closed?
 end
 
+# dd intentionally stops with ENOSPC ("No space left on device", exit 1) once free space is full
 def write_pass_to_file(pass_type, target_file)
   case pass_type
   when :zero
@@ -2176,12 +2196,18 @@ def write_pass_to_file(pass_type, target_file)
     cmd = "tr '\\000' '\\377' < /dev/zero | dd of=#{target_file.shellescape} bs=4M status=none"
     run_priv_logged("/bin/sh", "-c", cmd)
   else
-    false
+    return false
   end
+
+  File.exist?(target_file) && (File.size(target_file) > 0 || run_priv_logged("test", "-s", target_file))
+rescue StandardError
+  false
 end
 
 def do_free_space_erasure(_distro = "other", _pms = {})
-  targets = discover_block_devices.select { |d| d[:mounted] && !d[:mountpoint].to_s.empty? && d[:fstype].to_s.downcase != "swap" }
+  targets = discover_block_devices.select do |d|
+    d[:mounted] && safe_user_data_mountpoint?(d[:mountpoint]) && !NON_FS_TOKENS.include?(d[:fstype].to_s.downcase)
+  end
   chosen_vols = select_disk_targets(targets, title: "Free Space Erasure - Mounted Volumes Only", hint: "Mounted volumes")
   return true if chosen_vols.empty?
 
@@ -2213,6 +2239,7 @@ def do_free_space_erasure(_distro = "other", _pms = {})
       mode[:passes].each_with_index do |ptype, pass_idx|
         say "    Pass #{pass_idx + 1}/#{mode[:passes].length} (#{ptype})..."
         pass_ok = false unless write_pass_to_file(ptype, work_file)
+        run_quiet_logged("sync")
         pass_ok = false unless run_priv_logged("rm", "-f", work_file)
       end
     ensure
@@ -2249,8 +2276,16 @@ def do_deleted_file_scan(distro = "other", pms = {})
     need_cmd("fls", distro, pms) || need_cmd("debugfs", distro, pms)
   end
 
-  candidates = discover_block_devices.select { |d| !d[:device].to_s.empty? }
-  chosen = select_disk_targets(candidates, title: "Deleted File Free-Space Scan", hint: "Select block devices/volumes")
+  candidates = discover_block_devices.select do |d|
+    ft = d[:fstype].to_s.strip.downcase
+    next false if d[:device].to_s.empty?
+    next false if d[:device].start_with?("/dev/loop", "/dev/zram", "/dev/ram")
+    next false if NON_FS_TOKENS.include?(ft)
+    next false if d[:type] == "disk" && ft.empty?
+
+    true
+  end
+  chosen = select_disk_targets(candidates, title: "Deleted File Free-Space Scan", hint: "Select filesystem volumes")
   return true if chosen.empty?
 
   action_choice = select_one_curses(
@@ -2281,6 +2316,8 @@ def do_deleted_file_scan(distro = "other", pms = {})
       out, st = Open3.capture2(*priv_cmd("fls", "-r", "-d", dev), err: File::NULL)
       if st.success?
         out.lines.each do |line|
+          next if line.strip.empty?
+
           findings << { target: dev, raw: line.strip, inode: line[/\*\s+[^:]+:\s*([0-9]+):/, 1] }
         end
       end
@@ -2330,10 +2367,10 @@ def do_deleted_file_scan(distro = "other", pms = {})
         yes_label: "Confirm delete/wipe",
         no_label: "Skip"
       )
-        if !tgt[:mountpoint].to_s.empty? && tgt[:fstype].to_s.downcase != "swap"
+        if safe_user_data_mountpoint?(tgt[:mountpoint]) && !NON_FS_TOKENS.include?(tgt[:fstype].to_s.downcase)
           zero_tmp = File.join(tgt[:mountpoint], ".gem_ruby_del_wipe_#{Process.pid}.bin")
           begin
-            run_priv_logged("dd", "if=/dev/zero", "of=#{zero_tmp}", "bs=4M", "status=none")
+            write_pass_to_file(:zero, zero_tmp)
           ensure
             run_priv_logged("rm", "-f", zero_tmp)
             run_quiet_logged("sync")
@@ -2490,6 +2527,7 @@ def select_browser_profiles_curses(profiles)
   Curses.cbreak
   Curses.noecho
   Curses.curs_set(0)
+  Curses.stdscr.keypad(true)
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2609,6 +2647,7 @@ def select_startup_to_disable_curses(entries)
   Curses.cbreak
   Curses.noecho
   Curses.curs_set(0)
+  Curses.stdscr.keypad(true)
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2824,6 +2863,7 @@ def select_bleachbit_curses(items = BLEACHBIT_ITEMS)
   Curses.cbreak
   Curses.noecho
   Curses.curs_set(0)
+  Curses.stdscr.keypad(true)
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2973,13 +3013,16 @@ def do_bleachbit_cleanup(distro = "other", pms = {})
       if user_name && !user_name.empty?
         pw = Etc.getpwnam(user_name) rescue nil
         if pw
-          Dir.glob("/tmp/*").each do |p|
+          Dir.glob("/tmp/*", File::FNM_DOTMATCH).each do |p|
+            bn = File.basename(p)
+            next if bn == "." || bn == ".." || bn.start_with?("gem_ruby")
+
             st = File.lstat(p) rescue nil
-            targets << p if st && st.uid == pw.uid && !File.basename(p).start_with?("gem_ruby")
+            targets << p if st && st.uid == pw.uid
           end
         end
       end
-      targets.select { |p| File.exist?(p) }.uniq.each { |t| all_ok = false unless run_human_logged("rm", "-rf", t) }
+      targets.select { |p| File.lstat(p) rescue false }.uniq.each { |t| all_ok = false unless run_human_logged("rm", "-rf", t) }
     when :empty_dirs
       removed = remove_empty_directories(home)
       say "  Removed #{removed} empty directory(ies)."
@@ -4914,6 +4957,7 @@ def select_steps_curses(steps)
   Curses.cbreak
   Curses.noecho
   Curses.curs_set(0)
+  Curses.stdscr.keypad(true)
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -5230,6 +5274,3 @@ end
 say "========================================="
 say "Config backups saved in: #{BACKUP_DIR}"
 say "Per-step logs saved in: #{LOGS_DIR}"
-```[cite: 2]
-
-Would you like to test the updated drive picker on **SMART readouts** or **ext4 defragmentation** next?
