@@ -3036,13 +3036,18 @@ end
 def detect_wine_verbs(wineprefix)
   verbs = []
   log_file = File.join(wineprefix, "winetricks.log")
-  verbs.concat(File.readlines(log_file, chomp: true).map(&:strip).reject(&:empty?)) if File.readable?(log_file)
+  if File.readable?(log_file)
+    File.readlines(log_file, chomp: true).each do |line|
+      tok = line.strip
+      verbs << tok if tok.match?(/\A[a-z0-9_+-]+\z/)
+    end
+  end
   if which("winetricks") && Dir.exist?(wineprefix)
     out, st = Open3.capture2({ "WINEPREFIX" => wineprefix }, "winetricks", "list-installed", err: File::NULL)
     if st.success?
       out.lines.each do |line|
-        tok = line.strip.split(/\s+/).first.to_s
-        verbs << tok unless tok.empty? || tok.end_with?(":")
+        tok = line.strip
+        verbs << tok if tok.match?(/\A[a-z0-9_+-]+\z/)
       end
     end
   end
