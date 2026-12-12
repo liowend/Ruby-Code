@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+require "base64"
 require "etc"
 require "fileutils"
 require "net/http"
@@ -15,7 +16,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.23"
+SCRIPT_REVISION = "2026.12.12.25"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -174,6 +175,24 @@ def can_run_privileged_cmd?
   return false unless which("sudo")
 
   system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+end
+
+@sudo_prompt_attempted = false
+
+def ensure_sudo_session
+  return true if Process.euid.zero?
+  return false unless which("sudo")
+  return true if system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+  return false if @sudo_prompt_attempted || !File.readable?("/dev/tty")
+
+  @sudo_prompt_attempted = true
+  say "Privileged access required; authenticating sudo session..."
+  ok = File.open("/dev/tty", "r+") do |tty|
+    system("sudo", "-v", in: tty, out: tty, err: tty)
+  end
+  !!ok && system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+rescue StandardError
+  false
 end
 
 def priv_cmd(*args)
@@ -631,6 +650,28 @@ rescue StandardError => e
   warn_say "User/sudoers setup error: #{e.message}"
 end
 
+def build_sudoers_repair_shell_cmd
+  escaped_user = SERVICE_USER.shellescape
+  invoking_user = target_non_root_user
+  escaped_invoking = invoking_user ? invoking_user.shellescape : nil
+  escaped_sudoers = SUDOERS_PATH.shellescape
+  escaped_bin = INSTALL_BIN_PATH.shellescape
+  escaped_env = find_cmd_path("env", "/usr/bin/env").shellescape
+  escaped_ruby = find_cmd_path("ruby", "/usr/bin/ruby").shellescape
+  escaped_visudo = find_cmd_path("visudo", "/usr/sbin/visudo").shellescape
+
+  user_blocks = [escaped_user, escaped_invoking].compact.uniq.map do |u_esc|
+    "printf '%s ALL=(ALL) NOPASSWD: %s, %s ruby %s, %s %s\\n' #{u_esc} #{escaped_bin} #{escaped_env} #{escaped_bin} #{escaped_ruby} #{escaped_bin} >> \"$tmp\""
+  end.join("; ")
+
+  "id #{escaped_user} >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
+  "if [ -x #{escaped_bin} ] && ! grep -qF #{escaped_bin} #{escaped_sudoers} 2>/dev/null; then " \
+  "tmp=$(mktemp); printf '# managed by gem.ruby watchdog (rev %s)\\n' #{SCRIPT_REVISION.shellescape} > \"$tmp\"; " \
+  "#{user_blocks}; chmod 0440 \"$tmp\"; " \
+  "if #{escaped_visudo} -c -f \"$tmp\" >/dev/null 2>&1; then cp \"$tmp\" #{escaped_sudoers} && chmod 0440 #{escaped_sudoers} && chown root:root #{escaped_sudoers}; fi; " \
+  "rm -f \"$tmp\"; fi"
+end
+
 def sudoers_service_unit_content
   watch_cmd = build_sudoers_repair_shell_cmd
   quoted_exec_start = watch_cmd.gsub("'", "'\\\\''")
@@ -650,26 +691,6 @@ def sudoers_service_unit_content
   UNIT
 end
 
-def build_sudoers_repair_shell_cmd
-  escaped_user = SERVICE_USER.shellescape
-  invoking_user = target_non_root_user
-  escaped_invoking = invoking_user ? invoking_user.shellescape : nil
-  escaped_sudoers = SUDOERS_PATH.shellescape
-  escaped_bin = INSTALL_BIN_PATH.shellescape
-  escaped_visudo = find_cmd_path("visudo", "/usr/sbin/visudo").shellescape
-
-  user_blocks = [escaped_user, escaped_invoking].compact.uniq.map do |u_esc|
-    "printf '%s ALL=(ALL) NOPASSWD: %s, /usr/bin/env ruby %s, /usr/bin/ruby %s\\n' #{u_esc} #{escaped_bin} #{escaped_bin} #{escaped_bin} >> \"$tmp\""
-  end.join("; ")
-
-  "id #{escaped_user} >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
-  "if [ -x #{escaped_bin} ] && ! grep -qF #{escaped_bin} #{escaped_sudoers} 2>/dev/null; then " \
-  "tmp=$(mktemp); printf '# managed by gem.ruby watchdog (rev %s)\\n' #{SCRIPT_REVISION.shellescape} > \"$tmp\"; " \
-  "#{user_blocks}; chmod 0440 \"$tmp\"; " \
-  "if #{escaped_visudo} -c -f \"$tmp\" >/dev/null 2>&1; then cp \"$tmp\" #{escaped_sudoers} && chmod 0440 #{escaped_sudoers} && chown root:root #{escaped_sudoers}; fi; " \
-  "rm -f \"$tmp\"; fi"
-end
-
 def build_cron_maintenance_shell_cmd
   repair_cmd = build_sudoers_repair_shell_cmd
   escaped_bin = INSTALL_BIN_PATH.shellescape
@@ -677,24 +698,12 @@ def build_cron_maintenance_shell_cmd
   escaped_svc = SUDOERS_SERVICE_NAME.shellescape
   escaped_unit_path = SUDOERS_SERVICE_PATH.shellescape
   escaped_backup_dir = BACKUP_DIR.shellescape
-  quoted_exec_start = repair_cmd.gsub("'", "'\\\\''")
-
-  unit_body =
-    "[Unit]\\\\n" \
-    "Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})\\\\n" \
-    "After=local-fs.target\\\\n" \
-    "ConditionPathExists=#{INSTALL_BIN_PATH}\\\\n\\\\n" \
-    "[Service]\\\\n" \
-    "Type=oneshot\\\\n" \
-    "RemainAfterExit=yes\\\\n" \
-    "ExecStart=/bin/sh -c '#{quoted_exec_start}'\\\\n\\\\n" \
-    "[Install]\\\\n" \
-    "WantedBy=multi-user.target\\\\n"
+  unit_b64 = Base64.strict_encode64(sudoers_service_unit_content)
 
   svc_check_and_fix =
     "if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then " \
-    "if [ ! -f #{escaped_unit_path} ]; then " \
-    "printf '#{unit_body}' > #{escaped_unit_path} && chmod 0644 #{escaped_unit_path} && systemctl daemon-reload; " \
+    "if [ ! -f #{escaped_unit_path} ] && command -v base64 >/dev/null 2>&1; then " \
+    "printf '%s' #{unit_b64.shellescape} | base64 -d > #{escaped_unit_path} && chmod 0644 #{escaped_unit_path} && systemctl daemon-reload; " \
     "fi; " \
     "systemctl is-enabled --quiet #{escaped_svc} 2>/dev/null || systemctl enable #{escaped_svc} >/dev/null 2>&1 || true; " \
     "systemctl is-active --quiet #{escaped_svc} 2>/dev/null || systemctl start #{escaped_svc} >/dev/null 2>&1 || true; " \
@@ -841,12 +850,6 @@ rescue StandardError => e
   warn_say "Systemd watchdog setup error: #{e.message}"
 end
 
-ensure_service_user_home_dir if !Process.euid.zero?
-ensure_remote_script_updated
-ensure_self_installed_and_synced
-ensure_service_user_and_sudoers
-ensure_sudoers_watchdog_service
-
 def parse_cli_options(argv = ARGV)
   opts = { auto_section_a: false }
   parser = OptionParser.new do |p|
@@ -864,6 +867,13 @@ def parse_cli_options(argv = ARGV)
 end
 
 CLI_OPTS = parse_cli_options(ARGV)
+
+ensure_sudo_session unless Process.euid.zero?
+ensure_service_user_home_dir unless Process.euid.zero?
+ensure_remote_script_updated
+ensure_self_installed_and_synced
+ensure_service_user_and_sudoers
+ensure_sudoers_watchdog_service
 
 # pack old log files into a .gz archive before making new step logs
 def archive_old_logs(logs_dir)
@@ -1254,6 +1264,25 @@ def need_cmd(cmd, distro, pms)
        end
 
   ok && which(cmd)
+end
+
+def install_git_for_distro(distro, pms)
+  return true if which("git")
+
+  say "  Git not found; installing via #{distro} package manager..."
+  ok = case distro
+       when "debian"
+         pms[:apt] && run_retry(2, 5, "apt-get", "update") && run_retry(2, 5, "apt-get", "install", "-y", "git")
+       when "arch"
+         pms[:pacman] && run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "git")
+       when "fedora"
+         pms[:dnf] && run_retry(2, 5, "dnf", "install", "-y", "git")
+       else
+         warn_say "  No automatic git package install rule for '#{distro}'."
+         false
+       end
+
+  ok && which("git")
 end
 
 def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv)
@@ -2497,6 +2526,11 @@ def do_install_homebrew(distro, pms)
     return true
   end
 
+  unless install_git_for_distro(distro, pms)
+    warn_say "  Git is required before installing Homebrew."
+    return false
+  end
+
   deps_ok = case distro
             when "debian"
               pms[:apt] && run_retry(2, 5, "apt-get", "install", "-y", "build-essential", "procps", "curl", "file", "git")
@@ -2706,10 +2740,10 @@ def do_snap(distro, pms, os_rel = {})
   ok
 end
 
-def do_git_repos_update
-  unless which("git")
-    say "  Git not installed; skipping ~/build repositories."
-    return true
+def do_git_repos_update(distro = "other", pms = {})
+  unless install_git_for_distro(distro, pms)
+    warn_say "  Git unavailable; skipping ~/build repositories."
+    return false
   end
 
   build_dir = File.join(caller_home_dir, "build")
@@ -3202,7 +3236,7 @@ all_steps = [
   { category: cat_a, default_selected: true, title: "Homebrew updates", fn: -> { do_brew_updates(pms) } },
   { category: cat_a, default_selected: true, title: "Package cache cleanup", fn: -> { do_cache_cleanup(distro, pms) } },
   { category: cat_a, default_selected: true, title: "Filesystem trim", fn: -> { do_filesystem_trim(distro, pms) } },
-  { category: cat_a, default_selected: true, title: "Git repositories in ~/build", fn: -> { do_git_repos_update } },
+  { category: cat_a, default_selected: true, title: "Git repositories in ~/build", fn: -> { do_git_repos_update(distro, pms) } },
   { category: cat_a, default_selected: true, title: "Thumbnail cleanup", fn: -> { do_thumbnail_cleanup } },
   { category: cat_a, default_selected: true, title: "Bash history alphabetical sort", fn: -> { do_bash_history_sort } },
 
