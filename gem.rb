@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.13.49"
+SCRIPT_REVISION = "2026.12.13.50"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -2055,6 +2055,26 @@ def select_disk_targets(candidates, title:, hint:)
   end
 end
 
+def run_smart_logged(*cmd, log_path: current_log_file)
+  actual = running_as_service_user? ? cmd.map(&:to_s) : priv_cmd(*cmd).map(&:to_s)
+  log_line("CMD (chdir=#{Dir.pwd}): #{actual.join(' ')}", log_path)
+  out, status = Open3.capture2e(*actual)
+  append_log_raw(out, log_path)
+  log_line("[exit=#{status.exitstatus}]", log_path)
+
+  # smartctl returns bitmask exit codes; bits 0-1 (value 1 or 2) indicate CLI/open failure
+  is_smartctl = File.basename(cmd[0].to_s) == "smartctl"
+  ok = status.success? || (is_smartctl && (status.exitstatus & 0x03).zero?)
+
+  if ok && !out.to_s.empty?
+    STDOUT_MUTEX.synchronize { puts(out) }
+  end
+  ok
+rescue StandardError => e
+  log_line("CMD ERROR: #{e.message}", log_path)
+  false
+end
+
 # disk actions
 def do_smart_readouts(distro, pms)
   maybe_install_detected_fs_packages(distro, pms)
@@ -2077,20 +2097,20 @@ def do_smart_readouts(distro, pms)
 
     ok = if has_smartctl
            if is_nvme
-             run_priv_logged("smartctl", "-d", "nvme", "-H", "-A", dev) ||
-               run_priv_logged("smartctl", "-d", "nvme", "-a", dev) ||
-               run_priv_logged("smartctl", "-H", "-A", dev) ||
-               run_priv_logged("smartctl", "-a", dev)
+             run_smart_logged("smartctl", "-d", "nvme", "-H", "-A", dev) ||
+               run_smart_logged("smartctl", "-d", "nvme", "-a", dev) ||
+               run_smart_logged("smartctl", "-H", "-A", dev) ||
+               run_smart_logged("smartctl", "-a", dev)
            else
-             run_priv_logged("smartctl", "-H", "-A", dev) ||
-               run_priv_logged("smartctl", "-a", dev)
+             run_smart_logged("smartctl", "-H", "-A", dev) ||
+               run_smart_logged("smartctl", "-a", dev)
            end
          else
            false
          end
 
     if !ok && is_nvme && which("nvme")
-      ok = run_priv_logged("nvme", "smart-log", dev)
+      ok = run_smart_logged("nvme", "smart-log", dev)
     end
 
     unless ok
