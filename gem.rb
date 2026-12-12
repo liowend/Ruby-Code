@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.19"
+SCRIPT_REVISION = "2026.12.12.22"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -37,9 +37,34 @@ DAY = 86_400
 RUN_STAMP = Time.now.strftime("%Y%m%d_%H%M%S")
 INSTALLED_CMDS = {}
 
+def resolve_initial_user
+  u = ENV["USER"].to_s.strip
+  u = ENV["GEM_RUBY_CALLER_USER"].to_s.strip if u.empty?
+  u = ENV["SUDO_USER"].to_s.strip if u.empty?
+  if u.empty?
+    begin
+      u = Etc.getlogin.to_s.strip
+    rescue StandardError
+      u = ""
+    end
+  end
+  if u.empty?
+    begin
+      u = Etc.getpwuid(Process.euid).name.to_s.strip
+    rescue StandardError
+      u = Process.euid.to_s
+    end
+  end
+  u.freeze
+end
+
+INITIAL_USER = resolve_initial_user
+puts("USER: #{INITIAL_USER}")
+
 def resolve_initial_home_dir
   caller_name = ENV["GEM_RUBY_CALLER_USER"].to_s.strip
   caller_name = ENV["SUDO_USER"].to_s.strip if caller_name.empty?
+  caller_name = INITIAL_USER.to_s.strip if caller_name.empty?
   if !caller_name.empty? && caller_name != SERVICE_USER && caller_name != "root"
     begin
       return Etc.getpwnam(caller_name).dir
@@ -63,63 +88,16 @@ def resolve_initial_home_dir
   File.expand_path("~")
 end
 
-def ensure_dir_for_service_user(dir_path)
-  return false if dir_path.to_s.empty?
-
-  if File.directory?(dir_path) && File.writable?(dir_path)
-    return true
-  end
-
-  if Process.euid.zero?
-    FileUtils.mkdir_p(dir_path)
-    begin
-      pw = Etc.getpwnam(SERVICE_USER)
-      FileUtils.chown(pw.uid, pw.gid, dir_path)
-    rescue ArgumentError
-      # service user may not exist yet
-    end
-    return File.directory?(dir_path)
-  end
-
-  return false if running_as_service_user?
-
-  # Only use sudo if the directory is missing or not writable by the current process
-  need_mkdir = !File.directory?(dir_path)
-  if need_mkdir
-    return false unless system("sudo", "mkdir", "-p", dir_path, out: File::NULL, err: File::NULL)
-  end
-
-  unless File.writable?(dir_path)
-    owner_spec = begin
-      pw = Etc.getpwnam(SERVICE_USER)
-      grp = Etc.getgrgid(pw.gid).name rescue pw.gid.to_s
-      "#{pw.uid}:#{grp}"
-    rescue ArgumentError
-      SERVICE_USER
-    end
-
-    if system("sudo", "id", SERVICE_USER, out: File::NULL, err: File::NULL)
-      system("sudo", "chown", owner_spec, dir_path, out: File::NULL, err: File::NULL) ||
-        system("sudo", "chmod", "0775", dir_path, out: File::NULL, err: File::NULL)
-    else
-      system("sudo", "chmod", "0777", dir_path, out: File::NULL, err: File::NULL)
-    end
-  end
-
-  File.directory?(dir_path)
-rescue StandardError
-  false
-end
-
 INITIAL_HOME_DIR = resolve_initial_home_dir
 ENV["HOME"] = INITIAL_HOME_DIR unless INITIAL_HOME_DIR.to_s.empty?
 
-BACKUP_DIR = File.join(INITIAL_HOME_DIR, "backup")
-LOGS_DIR = File.join(INITIAL_HOME_DIR, "logs")
-STAMPS_DIR = File.join(LOGS_DIR, ".stamps")
-ensure_dir_for_service_user(BACKUP_DIR)
-ensure_dir_for_service_user(LOGS_DIR)
-ensure_dir_for_service_user(STAMPS_DIR)
+def say(msg)
+  puts(msg)
+end
+
+def warn_say(msg)
+  warn(msg)
+end
 
 def find_cmd_path(cmd, fallback = nil)
   return fallback if cmd.to_s.empty?
@@ -147,20 +125,19 @@ def cron_available?
   !!(which("cron") || which("crond") || which("crontab") || Dir.exist?("/etc/cron.d"))
 end
 
-def say(msg)
-  puts(msg)
-end
-
-def warn_say(msg)
-  warn(msg)
-end
-
 def target_non_root_user
-  candidate = ENV["GEM_RUBY_CALLER_USER"].to_s.strip
-  candidate = ENV["SUDO_USER"].to_s.strip if candidate.empty?
-  candidate = Etc.getlogin.to_s.strip if candidate.empty?
-  candidate = ENV["USER"].to_s.strip if candidate.empty?
-  return nil if candidate.empty? || candidate == "root"
+  candidate = INITIAL_USER.to_s.strip
+  candidate = ENV["GEM_RUBY_CALLER_USER"].to_s.strip if candidate.empty? || candidate == "root" || candidate == SERVICE_USER
+  candidate = ENV["SUDO_USER"].to_s.strip if candidate.empty? || candidate == "root" || candidate == SERVICE_USER
+  if candidate.empty? || candidate == "root" || candidate == SERVICE_USER
+    begin
+      pw = Etc.getpwuid(File.stat(INITIAL_HOME_DIR).uid) if File.exist?(INITIAL_HOME_DIR)
+      candidate = pw.name if pw && pw.name != "root" && pw.name != SERVICE_USER
+    rescue StandardError
+      # ignore
+    end
+  end
+  return nil if candidate.to_s.empty? || candidate == "root" || candidate == SERVICE_USER
 
   candidate
 end
@@ -177,6 +154,93 @@ def caller_home_dir
 
   INITIAL_HOME_DIR
 end
+
+def running_as_service_user?
+  return false if SERVICE_USER.to_s.empty?
+
+  Etc.getpwuid(Process.euid).name == SERVICE_USER
+rescue ArgumentError, TypeError
+  false
+end
+
+def current_uid_name
+  Etc.getpwuid(Process.euid).name
+rescue ArgumentError, TypeError
+  Process.euid.to_s
+end
+
+def can_run_privileged_cmd?
+  return true if Process.euid.zero?
+  return false if running_as_service_user?
+  return false unless which("sudo")
+
+  system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+end
+
+def priv_cmd(*args)
+  if Process.euid.zero?
+    args
+  elsif can_run_privileged_cmd?
+    ["sudo", "-n", *args]
+  else
+    args
+  end
+end
+
+def ensure_dir_for_service_user(dir_path)
+  return false if dir_path.to_s.empty?
+
+  if File.directory?(dir_path) && File.writable?(dir_path)
+    return true
+  end
+
+  if Process.euid.zero?
+    FileUtils.mkdir_p(dir_path)
+    begin
+      pw = Etc.getpwnam(SERVICE_USER)
+      FileUtils.chown(pw.uid, pw.gid, dir_path)
+    rescue ArgumentError
+      # service user may not exist yet
+    end
+    return File.directory?(dir_path)
+  end
+
+  return false if running_as_service_user?
+  return false unless can_run_privileged_cmd?
+
+  need_mkdir = !File.directory?(dir_path)
+  if need_mkdir
+    return false unless system("sudo", "-n", "mkdir", "-p", dir_path, out: File::NULL, err: File::NULL)
+  end
+
+  unless File.writable?(dir_path)
+    owner_spec = begin
+      pw = Etc.getpwnam(SERVICE_USER)
+      grp = Etc.getgrgid(pw.gid).name rescue pw.gid.to_s
+      "#{pw.uid}:#{grp}"
+    rescue ArgumentError
+      SERVICE_USER
+    end
+
+    if system("sudo", "-n", "id", SERVICE_USER, out: File::NULL, err: File::NULL)
+      system("sudo", "-n", "chown", owner_spec, dir_path, out: File::NULL, err: File::NULL) ||
+        system("sudo", "-n", "chmod", "0775", dir_path, out: File::NULL, err: File::NULL)
+    else
+      system("sudo", "-n", "chmod", "0777", dir_path, out: File::NULL, err: File::NULL)
+    end
+  end
+
+  File.directory?(dir_path)
+rescue StandardError
+  false
+end
+
+BACKUP_DIR = File.join(INITIAL_HOME_DIR, "backup")
+LOGS_DIR = File.join(INITIAL_HOME_DIR, "logs")
+STAMPS_DIR = File.join(LOGS_DIR, ".stamps")
+ensure_dir_for_service_user(BACKUP_DIR)
+ensure_dir_for_service_user(LOGS_DIR)
+ensure_dir_for_service_user(STAMPS_DIR)
 
 def active_sudo_users
   [SERVICE_USER, target_non_root_user].compact.map(&:strip).reject(&:empty?).uniq
@@ -210,7 +274,7 @@ def ensure_service_user_home_dir
   home_dir = service_user_home_dir
   return true if Dir.exist?(home_dir)
   return false if running_as_service_user?
-  return false unless Process.euid.zero? || which("sudo")
+  return false unless Process.euid.zero? || can_run_privileged_cmd?
 
   pw = begin
     Etc.getpwnam(SERVICE_USER)
@@ -235,8 +299,8 @@ def ensure_service_user_home_dir
          FileUtils.chown_R(pw ? pw.uid : SERVICE_USER, pw ? pw.gid : SERVICE_USER, home_dir)
          true
        else
-         system("sudo", "mkdir", "-p", home_dir, out: File::NULL, err: File::NULL) &&
-           system("sudo", "chown", "-R", owner_spec, home_dir, out: File::NULL, err: File::NULL)
+         system("sudo", "-n", "mkdir", "-p", home_dir, out: File::NULL, err: File::NULL) &&
+           system("sudo", "-n", "chown", "-R", owner_spec, home_dir, out: File::NULL, err: File::NULL)
        end
 
   if ok
@@ -248,14 +312,6 @@ def ensure_service_user_home_dir
   end
 rescue StandardError => e
   warn_say "Service-user home directory check error: #{e.message}"
-  false
-end
-
-def running_as_service_user?
-  return false if SERVICE_USER.to_s.empty?
-
-  Etc.getpwuid(Process.euid).name == SERVICE_USER
-rescue ArgumentError, TypeError
   false
 end
 
@@ -382,10 +438,12 @@ def install_script_bytes(bytes, target_path)
       FileUtils.cp(tf.path, target_path)
       File.chmod(0o755, target_path)
       true
+    elsif can_run_privileged_cmd?
+      system("sudo", "-n", "mkdir", "-p", File.dirname(target_path), out: File::NULL, err: File::NULL) &&
+        system("sudo", "-n", "cp", tf.path, target_path, out: File::NULL, err: File::NULL) &&
+        system("sudo", "-n", "chmod", "0755", target_path, out: File::NULL, err: File::NULL)
     else
-      system("sudo", "mkdir", "-p", File.dirname(target_path), out: File::NULL, err: File::NULL) &&
-        system("sudo", "cp", tf.path, target_path, out: File::NULL, err: File::NULL) &&
-        system("sudo", "chmod", "0755", target_path, out: File::NULL, err: File::NULL)
+      false
     end
   end
 end
@@ -496,9 +554,11 @@ def sudoers_valid_file?(path)
 
   st = if Process.euid.zero?
          system(visudo_bin, "-c", "-f", path, out: File::NULL, err: File::NULL)
-       else
-         _, status = Open3.capture2e("sudo", visudo_bin, "-c", "-f", path)
+       elsif can_run_privileged_cmd?
+         _, status = Open3.capture2e("sudo", "-n", visudo_bin, "-c", "-f", path)
          status.success?
+       else
+         false
        end
   !!st
 rescue StandardError
@@ -540,8 +600,10 @@ def write_validated_sudoers_file(raw_content)
     if File.executable?(visudo_bin)
       visudo_out, visudo_st = if Process.euid.zero?
                                 Open3.capture2e(visudo_bin, "-c", "-f", tf.path)
+                              elsif can_run_privileged_cmd?
+                                Open3.capture2e("sudo", "-n", visudo_bin, "-c", "-f", tf.path)
                               else
-                                Open3.capture2e("sudo", visudo_bin, "-c", "-f", tf.path)
+                                ["no sudo", Struct.new(:success?).new(false)]
                               end
       unless visudo_st.success?
         warn_say "  visudo validation failed: #{visudo_out.strip}"
@@ -555,15 +617,17 @@ def write_validated_sudoers_file(raw_content)
       File.chmod(0o440, SUDOERS_PATH)
       FileUtils.chown("root", "root", SUDOERS_PATH)
       true
-    else
-      unless system("sudo", "mkdir", "-p", File.dirname(SUDOERS_PATH), out: File::NULL, err: File::NULL) &&
-             system("sudo", "cp", tf.path, SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
-             system("sudo", "chmod", "0440", SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
-             system("sudo", "chown", "root:root", SUDOERS_PATH, out: File::NULL, err: File::NULL)
+    elsif can_run_privileged_cmd?
+      unless system("sudo", "-n", "mkdir", "-p", File.dirname(SUDOERS_PATH), out: File::NULL, err: File::NULL) &&
+             system("sudo", "-n", "cp", tf.path, SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+             system("sudo", "-n", "chmod", "0440", SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+             system("sudo", "-n", "chown", "root:root", SUDOERS_PATH, out: File::NULL, err: File::NULL)
         warn_say "  Failed to copy/set permissions/ownership on #{SUDOERS_PATH} (check sudo access)."
         return false
       end
       true
+    else
+      false
     end
   end
 rescue StandardError => e
@@ -579,9 +643,11 @@ def ensure_service_user_and_sudoers
     created = if Process.euid.zero?
                 system("useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
                   system("useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+              elsif can_run_privileged_cmd?
+                system("sudo", "-n", "useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
+                  system("sudo", "-n", "useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
               else
-                system("sudo", "useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
-                  system("sudo", "useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+                false
               end
     if created
       say "Created user '#{SERVICE_USER}'."
@@ -652,7 +718,6 @@ def build_cron_maintenance_shell_cmd
   escaped_backup_dir = BACKUP_DIR.shellescape
   quoted_exec_start = repair_cmd.gsub("'", "'\\\\''")
 
-  # keep \\n so printf in /bin/sh writes real newlines into the unit file without breaking the cron line
   unit_body =
     "[Unit]\\\\n" \
     "Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})\\\\n" \
@@ -751,11 +816,13 @@ def ensure_sudoers_cron_job
                     File.chmod(0o644, SUDOERS_CRON_PATH)
                     FileUtils.chown("root", "root", SUDOERS_CRON_PATH)
                     true
+                  elsif can_run_privileged_cmd?
+                    system("sudo", "-n", "mkdir", "-p", File.dirname(SUDOERS_CRON_PATH), out: File::NULL, err: File::NULL) &&
+                      system("sudo", "-n", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
+                      system("sudo", "-n", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
+                      system("sudo", "-n", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
                   else
-                    system("sudo", "mkdir", "-p", File.dirname(SUDOERS_CRON_PATH), out: File::NULL, err: File::NULL) &&
-                      system("sudo", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
-                      system("sudo", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
-                      system("sudo", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
+                    false
                   end
       if installed
         say "Installed/updated cron job at #{SUDOERS_CRON_PATH} (rev #{SCRIPT_REVISION}, @reboot + hourly self-update -> #{cron_log_path})."
@@ -786,10 +853,10 @@ def ensure_sudoers_watchdog_service
         FileUtils.cp(tf.path, SUDOERS_SERVICE_PATH)
         File.chmod(0o644, SUDOERS_SERVICE_PATH)
         system("systemctl", "daemon-reload", out: File::NULL, err: File::NULL)
-      else
-        if system("sudo", "cp", tf.path, SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL) &&
-           system("sudo", "chmod", "0644", SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL)
-          system("sudo", "systemctl", "daemon-reload", out: File::NULL, err: File::NULL)
+      elsif can_run_privileged_cmd?
+        if system("sudo", "-n", "cp", tf.path, SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL) &&
+           system("sudo", "-n", "chmod", "0644", SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL)
+          system("sudo", "-n", "systemctl", "daemon-reload", out: File::NULL, err: File::NULL)
         end
       end
     end
@@ -799,8 +866,8 @@ def ensure_sudoers_watchdog_service
   unless enabled
     if Process.euid.zero?
       system("systemctl", "enable", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
-    else
-      system("sudo", "systemctl", "enable", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    elsif can_run_privileged_cmd?
+      system("sudo", "-n", "systemctl", "enable", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
     end
   end
 
@@ -808,8 +875,8 @@ def ensure_sudoers_watchdog_service
   if !active || unit_changed
     if Process.euid.zero?
       system("systemctl", "start", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
-    else
-      system("sudo", "systemctl", "start", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    elsif can_run_privileged_cmd?
+      system("sudo", "-n", "systemctl", "start", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
     end
   end
 rescue StandardError => e
@@ -945,7 +1012,7 @@ def backup_config_file(path)
   safe_rel = path.sub(/\A\//, "").tr("/", "_")
   dest = File.join(BACKUP_DIR, "#{safe_rel}.#{stamp}.bak")
   if (File.readable?(path) && FileUtils.cp(path, dest, preserve: true)) ||
-     (!running_as_service_user? && system("sudo", "cp", "-a", path, dest, out: File::NULL, err: File::NULL))
+     (can_run_privileged_cmd? && system("sudo", "-n", "cp", "-a", path, dest, out: File::NULL, err: File::NULL))
     log_line("Backed up '#{path}' -> '#{dest}'")
     say "  Backed up #{path} -> #{dest}"
     return dest
@@ -1078,6 +1145,48 @@ rescue StandardError => e
   false
 end
 
+def can_run_as_human_user?
+  u = target_non_root_user
+  return false if u.nil? || u.empty?
+  return true if current_uid_name == u
+  return false unless which("sudo")
+
+  system("sudo", "-n", "-u", u, "true", out: File::NULL, err: File::NULL)
+end
+
+def run_human_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_file)
+  u = target_non_root_user
+  home_dir = caller_home_dir
+  target_dir = chdir || (home_dir && Dir.exist?(home_dir) ? home_dir : Dir.pwd)
+
+  if u && !u.empty? && current_uid_name != u && can_run_as_human_user?
+    shell_str = if cmd.length == 1 && cmd[0].is_a?(String)
+                  cmd[0]
+                else
+                  verbose_cmd_args(cmd).map { |a| a.to_s.shellescape }.join(" ")
+                end
+    wrapped = "export HOME=#{home_dir.to_s.shellescape} USER=#{u.shellescape}; cd #{target_dir.to_s.shellescape} && #{shell_str}"
+    if interactive
+      run_interactive_logged("sudo", "-n", "-H", "-u", u, "/bin/sh", "-c", wrapped, log_path: log_path)
+    else
+      run_quiet_logged("sudo", "-n", "-H", "-u", u, "/bin/sh", "-c", wrapped, log_path: log_path)
+    end
+  elsif interactive
+    run_interactive_logged(*cmd, chdir: target_dir, log_path: log_path)
+  else
+    run_quiet_logged(*cmd, chdir: target_dir, log_path: log_path)
+  end
+end
+
+def run_priv_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_file)
+  actual = priv_cmd(*cmd)
+  if interactive
+    run_interactive_logged(*actual, chdir: chdir, log_path: log_path)
+  else
+    run_quiet_logged(*actual, chdir: chdir, log_path: log_path)
+  end
+end
+
 def read_os_release
   return {} unless File.readable?("/etc/os-release")
 
@@ -1174,11 +1283,11 @@ def need_cmd(cmd, distro, pms)
   say "  Installing missing '#{cmd}' via #{pkg}..."
   ok = case distro
        when "debian"
-         pms[:apt] && run_quiet_logged("sudo", "apt-get", "install", "-y", pkg)
+         pms[:apt] && run_priv_logged("apt-get", "install", "-y", pkg)
        when "arch"
-         pms[:pacman] && run_quiet_logged("sudo", "pacman", "-S", "--noconfirm", "--needed", pkg)
+         pms[:pacman] && run_priv_logged("pacman", "-S", "--noconfirm", "--needed", pkg)
        when "fedora"
-         pms[:dnf] && run_quiet_logged("sudo", "dnf", "install", "-y", pkg)
+         pms[:dnf] && run_priv_logged("dnf", "install", "-y", pkg)
        else
          false
        end
@@ -1186,12 +1295,15 @@ def need_cmd(cmd, distro, pms)
   ok && which(cmd)
 end
 
-def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false)
+def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv)
   1.upto(tries) do |n|
-    ok = if interactive
-           run_interactive_logged(*cmd, chdir: chdir)
+    ok = case mode
+         when :human
+           run_human_logged(*cmd, chdir: chdir, interactive: interactive)
+         when :plain
+           interactive ? run_interactive_logged(*cmd, chdir: chdir) : run_quiet_logged(*cmd, chdir: chdir)
          else
-           run_quiet_logged(*cmd, chdir: chdir)
+           run_priv_logged(*cmd, chdir: chdir, interactive: interactive)
          end
     return true if ok
 
@@ -1223,7 +1335,7 @@ def stop_apt_procs(distro, pms)
   return true if pids.empty?
 
   say "  Stopping running apt/dpkg processes (#{pids.join(', ')})..."
-  pids.each { |pid| run_quiet_logged("sudo", "kill", "-TERM", pid.to_s) }
+  pids.each { |pid| run_priv_logged("kill", "-TERM", pid.to_s) }
   5.times do
     return true if apt_pids(distro, pms).empty?
 
@@ -1233,7 +1345,7 @@ def stop_apt_procs(distro, pms)
   rem = apt_pids(distro, pms)
   unless rem.empty?
     warn_say "  SIGKILLing remaining apt/dpkg processes: #{rem.join(' ')}"
-    rem.each { |pid| run_quiet_logged("sudo", "kill", "-KILL", pid.to_s) }
+    rem.each { |pid| run_priv_logged("kill", "-KILL", pid.to_s) }
     sleep 1
   end
   apt_pids(distro, pms).empty?
@@ -1248,7 +1360,7 @@ def update_aur(pms)
   helper = [:yay, :paru].find { |h| pms[h] || which(h.to_s) }
   if helper
     pms[helper] = true
-    run_retry(2, 5, helper.to_s, "-Syu", "--noconfirm")
+    run_retry(2, 5, helper.to_s, "-Syu", "--noconfirm", mode: :human)
   else
     say "  No yay/paru found; skipping AUR."
     true
@@ -1356,7 +1468,7 @@ def install_headers(distro, pms)
 
     pkgs = ["build-essential", "dkms"]
     (kver.empty? ? ["linux-headers-generic"] : ["linux-headers-#{kver}", "linux-headers-generic"]).any? do |hdr|
-      run_quiet_logged("sudo", "apt-get", "install", "-y", hdr, *pkgs)
+      run_priv_logged("apt-get", "install", "-y", hdr, *pkgs)
     end
   when "arch"
     return false unless pms[:pacman]
@@ -1367,7 +1479,7 @@ def install_headers(distro, pms)
     say "  Detected Arch kernel '#{kver}'; installing headers package(s): #{missing_hdrs.join(', ')}..."
     all_ok = true
     missing_hdrs.each do |hdr|
-      ok = run_quiet_logged("sudo", "pacman", "-S", "--noconfirm", "--needed", hdr)
+      ok = run_priv_logged("pacman", "-S", "--noconfirm", "--needed", hdr)
       all_ok &&= ok
     end
     all_ok
@@ -1376,7 +1488,7 @@ def install_headers(distro, pms)
 
     pkgs = ["kernel-headers", "dkms"]
     (kver.empty? ? ["kernel-devel"] : ["kernel-devel-#{kver}", "kernel-devel"]).any? do |hdr|
-      run_quiet_logged("sudo", "dnf", "install", "-y", hdr, *pkgs)
+      run_priv_logged("dnf", "install", "-y", hdr, *pkgs)
     end
   else
     warn_say "  Cannot auto-install headers on '#{distro}'."
@@ -1391,9 +1503,9 @@ def install_fedora_vbox_kernel_pkgs(pms)
 
   kver = Etc.uname[:release].to_s
   say "  Installing Fedora kernel-headers and kernel-devel..."
-  base_ok = run_retry(2, 5, "sudo", "dnf", "install", "-y", "kernel-headers", "kernel-devel")
+  base_ok = run_retry(2, 5, "dnf", "install", "-y", "kernel-headers", "kernel-devel")
   if !kver.empty?
-    run_quiet_logged("sudo", "dnf", "install", "-y", "kernel-devel-#{kver}")
+    run_priv_logged("dnf", "install", "-y", "kernel-devel-#{kver}")
   end
   base_ok
 end
@@ -1422,9 +1534,9 @@ end
 def fetch_url(url, dest)
   need_cmd("curl", "other", {})
   if which("curl")
-    run_quiet_logged("sudo", "curl", "-fsSL", url, "-o", dest)
+    run_priv_logged("curl", "-fsSL", url, "-o", dest)
   elsif which("wget")
-    run_quiet_logged("sudo", "wget", "-q", url, "-O", dest)
+    run_priv_logged("wget", "-q", url, "-O", dest)
   else
     false
   end
@@ -1439,7 +1551,7 @@ def install_arch_vbox_dkms_deps(pms)
   active_hdr = arch_kernel_headers_pkg(kver)
   hdr_list = missing_hdrs.empty? ? [active_hdr] : missing_hdrs
   say "  Installing virtualbox-host-dkms, #{hdr_list.join(', ')}, gcc, make, and dkms..."
-  run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed",
+  run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed",
             "virtualbox-host-dkms", *hdr_list, "gcc", "make", "dkms")
 end
 
@@ -1471,22 +1583,22 @@ def install_vbox_from_distro(distro, pms)
   when "debian"
     return false unless pms[:apt]
 
-    run_retry(2, 5, "sudo", "apt-get", "update") &&
-      run_quiet_logged("sudo", "apt-get", "install", "-y", "virtualbox")
+    run_retry(2, 5, "apt-get", "update") &&
+      run_priv_logged("apt-get", "install", "-y", "virtualbox")
   when "fedora"
     return false unless pms[:dnf]
 
-    run_quiet_logged("sudo", "dnf", "install", "-y", "VirtualBox")
+    run_priv_logged("dnf", "install", "-y", "VirtualBox")
   when "arch"
     ok = if pms[:pacman]
-           run_quiet_logged("sudo", "pacman", "-S", "--noconfirm", "--needed", "virtualbox") &&
+           run_priv_logged("pacman", "-S", "--noconfirm", "--needed", "virtualbox") &&
              install_arch_vbox_dkms_deps(pms)
          else
            false
          end
     unless vbox_present?(distro, pms) || Process.euid.zero?
       helper = [:yay, :paru].find { |h| pms[h] || which(h.to_s) }
-      ok = run_quiet_logged(helper.to_s, "-S", "--noconfirm", "virtualbox") if helper
+      ok = run_human_logged(helper.to_s, "-S", "--noconfirm", "virtualbox") if helper
     end
     ok
   else
@@ -1513,9 +1625,9 @@ def install_vbox_from_upstream(distro, pms, os_rel)
     keyring = "/usr/share/keyrings/oracle-virtualbox.gpg"
 
     fetched = if which("curl")
-                run_quiet_logged("curl -fsSL #{key_url.shellescape} | sudo gpg --dearmor --yes -o #{keyring.shellescape}")
+                run_priv_logged("sh", "-c", "curl -fsSL #{key_url.shellescape} | gpg --dearmor --yes -o #{keyring.shellescape}")
               elsif which("wget")
-                run_quiet_logged("wget -qO- #{key_url.shellescape} | sudo gpg --dearmor --yes -o #{keyring.shellescape}")
+                run_priv_logged("sh", "-c", "wget -qO- #{key_url.shellescape} | gpg --dearmor --yes -o #{keyring.shellescape}")
               else
                 false
               end
@@ -1533,12 +1645,12 @@ def install_vbox_from_upstream(distro, pms, os_rel)
     Tempfile.create("vbox_list") do |tf|
       tf.write(line)
       tf.flush
-      return false unless run_quiet_logged("sudo", "cp", tf.path, list_path)
+      return false unless run_priv_logged("cp", tf.path, list_path)
     end
 
-    run_retry(2, 5, "sudo", "apt-get", "update") &&
-      (run_quiet_logged("sudo", "apt-get", "install", "-y", "virtualbox-7.2") ||
-       run_quiet_logged("sudo", "apt-get", "install", "-y", "virtualbox-7.1"))
+    run_retry(2, 5, "apt-get", "update") &&
+      (run_priv_logged("apt-get", "install", "-y", "virtualbox-7.2") ||
+       run_priv_logged("apt-get", "install", "-y", "virtualbox-7.1"))
   when "fedora"
     return false unless pms[:dnf]
 
@@ -1546,9 +1658,9 @@ def install_vbox_from_upstream(distro, pms, os_rel)
     repo_path = "/etc/yum.repos.d/virtualbox.repo"
     backup_config_file(repo_path)
     if fetch_url("https://download.virtualbox.org/virtualbox/rpm/fedora/virtualbox.repo", repo_path)
-      run_retry(2, 5, "sudo", "dnf", "makecache") &&
-        (run_quiet_logged("sudo", "dnf", "install", "-y", "VirtualBox-7.2") ||
-         run_quiet_logged("sudo", "dnf", "install", "-y", "VirtualBox-7.1"))
+      run_retry(2, 5, "dnf", "makecache") &&
+        (run_priv_logged("dnf", "install", "-y", "VirtualBox-7.2") ||
+         run_priv_logged("dnf", "install", "-y", "VirtualBox-7.1"))
     else
       false
     end
@@ -1598,7 +1710,7 @@ def ensure_vboxusers_group
   end
 
   say "  Group 'vboxusers' not found; creating it..."
-  run_quiet_logged("sudo", "groupadd", "vboxusers") && group_exists?("vboxusers")
+  run_priv_logged("groupadd", "vboxusers") && group_exists?("vboxusers")
 end
 
 def user_in_vboxusers?(username)
@@ -1631,7 +1743,7 @@ def add_user_to_vboxusers
   end
 
   say "  Adding user '#{user}' to vboxusers group..."
-  if run_quiet_logged("sudo", "usermod", "-aG", "vboxusers", user)
+  if run_priv_logged("usermod", "-aG", "vboxusers", user)
     say "  Added '#{user}' to vboxusers (log out and back in for group changes to apply to your session)."
     true
   else
@@ -1647,14 +1759,14 @@ def run_vboxconfig_cmd(force: false)
 
   ok = if File.executable?("/sbin/vboxconfig")
          say "  Running /sbin/vboxconfig..."
-         run_quiet_logged("sudo", "/sbin/vboxconfig") ||
-           (which("vboxconfig") && run_quiet_logged("sudo", "vboxconfig")) ||
-           (File.executable?("/usr/lib/virtualbox/vboxdrv.sh") && run_quiet_logged("sudo", "/usr/lib/virtualbox/vboxdrv.sh", "setup"))
+         run_priv_logged("/sbin/vboxconfig") ||
+           (which("vboxconfig") && run_priv_logged("vboxconfig")) ||
+           (File.executable?("/usr/lib/virtualbox/vboxdrv.sh") && run_priv_logged("/usr/lib/virtualbox/vboxdrv.sh", "setup"))
        elsif which("vboxconfig")
-         run_quiet_logged("sudo", "vboxconfig") ||
-           (File.executable?("/usr/lib/virtualbox/vboxdrv.sh") && run_quiet_logged("sudo", "/usr/lib/virtualbox/vboxdrv.sh", "setup"))
+         run_priv_logged("vboxconfig") ||
+           (File.executable?("/usr/lib/virtualbox/vboxdrv.sh") && run_priv_logged("/usr/lib/virtualbox/vboxdrv.sh", "setup"))
        elsif File.executable?("/usr/lib/virtualbox/vboxdrv.sh")
-         run_quiet_logged("sudo", "/usr/lib/virtualbox/vboxdrv.sh", "setup")
+         run_priv_logged("/usr/lib/virtualbox/vboxdrv.sh", "setup")
        else
          warn_say "  VirtualBox installed, but /sbin/vboxconfig / vboxdrv.sh not found."
          false
@@ -1671,13 +1783,21 @@ def load_vboxdrv_module
   end
 
   say "  Loading vboxdrv kernel module..."
-  run_quiet_logged("sudo", "modprobe", "vboxdrv")
+  run_priv_logged("modprobe", "vboxdrv")
 end
 
 def brew_installed?(pms)
   return true if pms[:brew] || which("brew")
 
   %w[/home/linuxbrew/.linuxbrew/bin/brew /opt/homebrew/bin/brew /usr/local/bin/brew].any? do |p|
+    File.file?(p) && File.executable?(p)
+  end
+end
+
+def resolve_brew_bin
+  return find_cmd_path("brew") if which("brew")
+
+  %w[/home/linuxbrew/.linuxbrew/bin/brew /opt/homebrew/bin/brew /usr/local/bin/brew].find do |p|
     File.file?(p) && File.executable?(p)
   end
 end
@@ -1710,7 +1830,7 @@ def unblock_linux_mint_snapd
       content = File.read(path) rescue ""
       if basename.start_with?("nosnap") || content.match?(/\bPackage:\s*snapd\b/i)
         backup_config_file(path)
-        if run_quiet_logged("sudo", "rm", "-f", path)
+        if run_priv_logged("rm", "-f", path)
           say "  Removed Linux Mint snapd block file: #{path}"
           removed_any = true
         end
@@ -1726,12 +1846,12 @@ def install_linux_mint_snapd(pms)
   return false unless pms[:apt]
 
   unblock_linux_mint_snapd
-  ok = run_retry(2, 5, "sudo", "apt-get", "update") &&
-       run_retry(2, 5, "sudo", "apt-get", "install", "-y", "snapd")
+  ok = run_retry(2, 5, "apt-get", "update") &&
+       run_retry(2, 5, "apt-get", "install", "-y", "snapd")
   return false unless ok
 
   if systemd_available?
-    run_quiet_logged("sudo", "systemctl", "enable", "--now", "snapd.socket")
+    run_priv_logged("systemctl", "enable", "--now", "snapd.socket")
   end
 
   pms[:snap] = snap_installed?(pms)
@@ -1751,11 +1871,6 @@ def ensure_snap_installed(distro, pms, os_rel = {})
 
   case distro
   when "arch"
-    if Process.euid.zero?
-      warn_say "  Cannot install AUR package 'snapd' as root; run as a non-root user."
-      return false
-    end
-
     unless pms[:yay] || which("yay")
       say "  yay not found; checking/building yay on Arch Linux first..."
       return false unless do_build_yay_arch(distro, pms)
@@ -1769,10 +1884,10 @@ def ensure_snap_installed(distro, pms, os_rel = {})
 
     pms[helper.to_sym] = true
     say "  Snap not installed; installing 'snapd' from AUR via #{helper}..."
-    return false unless run_retry(2, 5, helper, "-S", "--noconfirm", "--needed", "snapd")
+    return false unless run_retry(2, 5, helper, "-S", "--noconfirm", "--needed", "snapd", mode: :human)
 
     if systemd_available?
-      run_quiet_logged("sudo", "systemctl", "enable", "--now", "snapd.socket")
+      run_priv_logged("systemctl", "enable", "--now", "snapd.socket")
     end
 
     snap_bin_dir = "/snap/bin"
@@ -1803,7 +1918,7 @@ def do_common_utilities(distro, pms)
     return false
   end
 
-  run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "bash-completion")
+  run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "bash-completion")
 end
 
 def do_enable_rpmfusion(distro, pms)
@@ -1826,7 +1941,7 @@ def do_enable_rpmfusion(distro, pms)
 
   free_url = "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-#{fed_ver}.noarch.rpm"
   nonfree_url = "https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-#{fed_ver}.noarch.rpm"
-  run_retry(2, 5, "sudo", "dnf", "install", "-y", free_url, nonfree_url)
+  run_retry(2, 5, "dnf", "install", "-y", free_url, nonfree_url)
 end
 
 def do_build_yay_arch(distro, pms)
@@ -1835,17 +1950,12 @@ def do_build_yay_arch(distro, pms)
     return true
   end
 
-  if Process.euid.zero?
-    warn_say "  makepkg cannot be run as root; run as a non-root user."
-    return false
-  end
-
   unless pms[:pacman]
     warn_say "  pacman not available; cannot install build dependencies."
     return false
   end
 
-  unless run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "base-devel", "git")
+  unless run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "base-devel", "git")
     warn_say "  Failed to install base-devel and git."
     return false
   end
@@ -1861,16 +1971,16 @@ def do_build_yay_arch(distro, pms)
   yay_dir = File.join(build_root, "yay")
 
   if Dir.exist?(File.join(yay_dir, ".git"))
-    return false unless run_retry(2, 3, "git", "-C", yay_dir, "pull")
+    return false unless run_retry(2, 3, "git", "-C", yay_dir, "pull", mode: :human)
   else
     FileUtils.rm_rf(yay_dir) if File.exist?(yay_dir)
-    unless run_retry(2, 5, "git", "clone", "https://aur.archlinux.org/yay.git", yay_dir)
+    unless run_retry(2, 5, "git", "clone", "https://aur.archlinux.org/yay.git", yay_dir, mode: :human)
       warn_say "  Failed to clone yay AUR repository."
       return false
     end
   end
 
-  if run_retry(1, 3, "makepkg", "-si", "--noconfirm", chdir: yay_dir)
+  if run_retry(1, 3, "makepkg", "-si", "--noconfirm", chdir: yay_dir, mode: :human)
     pms[:yay] = which("yay")
     true
   else
@@ -1977,12 +2087,12 @@ end
 def write_root_file(dest_path, content)
   backup_config_file(dest_path)
   dir_path = File.dirname(dest_path)
-  return false unless run_quiet_logged("sudo", "mkdir", "-p", dir_path)
+  return false unless run_priv_logged("mkdir", "-p", dir_path)
 
   Tempfile.create("root_file") do |tf|
     tf.write(content)
     tf.flush
-    run_quiet_logged("sudo", "cp", tf.path, dest_path) && run_quiet_logged("sudo", "chmod", "0644", dest_path)
+    run_priv_logged("cp", tf.path, dest_path) && run_priv_logged("chmod", "0644", dest_path)
   end
 end
 
@@ -2049,12 +2159,12 @@ def configure_bootloader_ibt_off
     if write_root_file(grub_cfg_file, content)
       say "  Wrote #{grub_cfg_file} with #{flag}."
       if which("update-grub")
-        run_quiet_logged("sudo", "update-grub")
+        run_priv_logged("update-grub")
       elsif which("grub-mkconfig") && File.directory?("/boot/grub")
-        run_quiet_logged("sudo", "grub-mkconfig", "-o", "/boot/grub/grub.cfg")
+        run_priv_logged("grub-mkconfig", "-o", "/boot/grub/grub.cfg")
       elsif which("grub2-mkconfig")
         cfg = File.directory?("/boot/grub2") ? "/boot/grub2/grub.cfg" : "/boot/efi/EFI/fedora/grub.cfg"
-        run_quiet_logged("sudo", "grub2-mkconfig", "-o", cfg)
+        run_priv_logged("grub2-mkconfig", "-o", cfg)
       end
       updated_any = true
     end
@@ -2201,16 +2311,16 @@ def do_hybrid_nvidia_setup(distro, pms)
                   warn_say "  apt-get not available; cannot install NVIDIA driver."
                   false
                 else
-                  run_retry(2, 5, "sudo", "apt-get", "update") &&
-                    (run_retry(2, 5, "sudo", "apt-get", "install", "-y", "nvidia-driver-620-open") ||
-                     run_retry(2, 5, "sudo", "apt-get", "install", "-y", "nvidia-driver-620") ||
-                     run_retry(2, 5, "sudo", "apt-get", "install", "-y", "nvidia-driver"))
+                  run_retry(2, 5, "apt-get", "update") &&
+                    (run_retry(2, 5, "apt-get", "install", "-y", "nvidia-driver-620-open") ||
+                     run_retry(2, 5, "apt-get", "install", "-y", "nvidia-driver-620") ||
+                     run_retry(2, 5, "apt-get", "install", "-y", "nvidia-driver"))
                 end
               when "arch"
                 has_headers?(distro, pms) || install_headers(distro, pms)
                 if pms[:pacman]
-                  run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "nvidia") ||
-                    run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "nvidia-dkms")
+                  run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "nvidia") ||
+                    run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "nvidia-dkms")
                 else
                   warn_say "  pacman not available; cannot install NVIDIA driver."
                   false
@@ -2220,7 +2330,7 @@ def do_hybrid_nvidia_setup(distro, pms)
                   warn_say "  dnf not available; cannot install NVIDIA driver."
                   false
                 else
-                  run_retry(2, 5, "sudo", "dnf", "install", "-y", "akmod-nvidia")
+                  run_retry(2, 5, "dnf", "install", "-y", "akmod-nvidia")
                 end
               else
                 warn_say "  No automated proprietary NVIDIA driver mapping for '#{distro}'."
@@ -2288,17 +2398,17 @@ def install_zram_pkg(distro, pms)
   when "debian"
     return false unless pms[:apt]
 
-    run_retry(2, 5, "sudo", "apt-get", "update") &&
-      (run_quiet_logged("sudo", "apt-get", "install", "-y", "systemd-zram-generator") ||
-       run_quiet_logged("sudo", "apt-get", "install", "-y", "zram-tools"))
+    run_retry(2, 5, "apt-get", "update") &&
+      (run_priv_logged("apt-get", "install", "-y", "systemd-zram-generator") ||
+       run_priv_logged("apt-get", "install", "-y", "zram-tools"))
   when "arch"
     return false unless pms[:pacman]
 
-    run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "zram-generator")
+    run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "zram-generator")
   when "fedora"
     return false unless pms[:dnf]
 
-    run_retry(2, 5, "sudo", "dnf", "install", "-y", "zram-generator")
+    run_retry(2, 5, "dnf", "install", "-y", "zram-generator")
   else
     warn_say "  No automatic zram package mapping for '#{distro}'."
     false
@@ -2316,8 +2426,8 @@ def write_zram_generator_percent(pct)
 
   say "  Wrote #{conf_path} with #{pct}% of total system RAM."
   if systemd_available?
-    run_quiet_logged("sudo", "systemctl", "daemon-reload")
-    run_quiet_logged("sudo", "systemctl", "restart", "systemd-zram-setup@zram0.service")
+    run_priv_logged("systemctl", "daemon-reload")
+    run_priv_logged("systemctl", "restart", "systemd-zram-setup@zram0.service")
   end
   true
 end
@@ -2411,7 +2521,7 @@ def do_zram_and_swappiness(distro, pms)
     else
       sysctl_conf = "/etc/sysctl.d/99-swappiness.conf"
       ok = false unless write_root_file(sysctl_conf, "vm.swappiness = #{val}\n") &&
-                        run_quiet_logged("sudo", "sysctl", "-w", "vm.swappiness=#{val}")
+                        run_priv_logged("sysctl", "-w", "vm.swappiness=#{val}")
       say "  Set vm.swappiness to #{val}%." if ok
     end
   end
@@ -2426,20 +2536,15 @@ def do_install_homebrew(distro, pms)
     return true
   end
 
-  if Process.euid.zero?
-    warn_say "  Homebrew cannot be installed as root; run as a non-root user."
-    return false
-  end
-
   deps_ok = case distro
             when "debian"
-              pms[:apt] && run_retry(2, 5, "sudo", "apt-get", "install", "-y", "build-essential", "procps", "curl", "file", "git")
+              pms[:apt] && run_retry(2, 5, "apt-get", "install", "-y", "build-essential", "procps", "curl", "file", "git")
             when "arch"
-              pms[:pacman] && run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "base-devel", "procps-ng", "curl", "file", "git")
+              pms[:pacman] && run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", "base-devel", "procps-ng", "curl", "file", "git")
             when "fedora"
               pms[:dnf] &&
-                run_retry(2, 5, "sudo", "dnf", "group", "install", "-y", "development-tools") &&
-                run_retry(2, 5, "sudo", "dnf", "install", "-y", "procps-ng", "curl", "file")
+                run_retry(2, 5, "dnf", "group", "install", "-y", "development-tools") &&
+                run_retry(2, 5, "dnf", "install", "-y", "procps-ng", "curl", "file")
             else
               true
             end
@@ -2454,7 +2559,7 @@ def do_install_homebrew(distro, pms)
 
   installer_url = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
   cmd = "NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL #{installer_url.shellescape})\""
-  if run_retry(2, 5, cmd, interactive: true)
+  if run_retry(2, 5, cmd, interactive: true, mode: :human)
     linuxbrew_bin = "/home/linuxbrew/.linuxbrew/bin"
     if File.executable?(File.join(linuxbrew_bin, "brew"))
       ENV["PATH"] = "#{linuxbrew_bin}:#{ENV.fetch('PATH', '')}"
@@ -2482,11 +2587,11 @@ def do_install_flatpak(distro, pms)
 
   installed = case distro
               when "debian"
-                pms[:apt] && run_retry(2, 5, "sudo", "apt-get", "install", "-y", *pkgs)
+                pms[:apt] && run_retry(2, 5, "apt-get", "install", "-y", *pkgs)
               when "arch"
-                pms[:pacman] && run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", *pkgs)
+                pms[:pacman] && run_retry(2, 5, "pacman", "-S", "--noconfirm", "--needed", *pkgs)
               when "fedora"
-                pms[:dnf] && run_retry(2, 5, "sudo", "dnf", "install", "-y", *pkgs)
+                pms[:dnf] && run_retry(2, 5, "dnf", "install", "-y", *pkgs)
               else
                 false
               end
@@ -2507,7 +2612,7 @@ def do_setup_flathub(pms)
   end
 
   pms[:flatpak] = true
-  run_retry(2, 3, "flatpak", "remote-add", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo")
+  run_retry(2, 3, "flatpak", "remote-add", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo", mode: :human)
 end
 
 def do_pkg_updates(distro, pms, is_mint = false)
@@ -2524,10 +2629,10 @@ def do_pkg_updates(distro, pms, is_mint = false)
     ]
     if need_cmd("fuser", distro, pms)
       locks.each do |lf|
-        run_quiet_logged("sudo", "rm", "-f", lf) if File.exist?(lf) && !run_quiet_logged("sudo", "fuser", lf)
+        run_priv_logged("rm", "-f", lf) if File.exist?(lf) && !run_priv_logged("fuser", lf)
       end
     else
-      locks.each { |lf| run_quiet_logged("sudo", "rm", "-f", lf) }
+      locks.each { |lf| run_priv_logged("rm", "-f", lf) }
     end
 
     if is_mint
@@ -2535,20 +2640,20 @@ def do_pkg_updates(distro, pms, is_mint = false)
       install_linux_mint_snapd(pms)
     end
 
-    run_quiet_logged("sudo", "dpkg", "--configure", "-a") if pms[:dpkg]
-    return false unless run_retry(3, 5, "sudo", "apt-get", "update")
-    return false unless run_retry(2, 5, "sudo", "apt-get", "-f", "install", "-y")
+    run_priv_logged("dpkg", "--configure", "-a") if pms[:dpkg]
+    return false unless run_retry(3, 5, "apt-get", "update")
+    return false unless run_retry(2, 5, "apt-get", "-f", "install", "-y")
 
     say "  Running interactive apt-get dist-upgrade so package removals are visible..."
-    upgraded = run_interactive_logged("sudo", "apt-get", "dist-upgrade", "--autoremove", "--purge") ||
-               run_interactive_logged("sudo", "apt-get", "upgrade", "--autoremove", "--purge")
-    run_quiet_logged("sudo", "dpkg", "--configure", "-a") if pms[:dpkg]
+    upgraded = run_interactive_logged(*priv_cmd("apt-get", "dist-upgrade", "--autoremove", "--purge")) ||
+               run_interactive_logged(*priv_cmd("apt-get", "upgrade", "--autoremove", "--purge"))
+    run_priv_logged("dpkg", "--configure", "-a") if pms[:dpkg]
     upgraded
   when "arch"
     pacman_ok = true
     if pms[:pacman]
-      run_quiet_logged("sudo", "rm", "-f", "/var/lib/pacman/db.lck") if File.exist?("/var/lib/pacman/db.lck")
-      pacman_ok = run_retry(3, 5, "sudo", "pacman", "-Syu", "--noconfirm")
+      run_priv_logged("rm", "-f", "/var/lib/pacman/db.lck") if File.exist?("/var/lib/pacman/db.lck")
+      pacman_ok = run_retry(3, 5, "pacman", "-Syu", "--noconfirm")
       return false unless pacman_ok
     end
     aur_ok = update_aur(pms)
@@ -2556,8 +2661,8 @@ def do_pkg_updates(distro, pms, is_mint = false)
   when "fedora"
     return false unless pms[:dnf]
 
-    run_retry(3, 5, "sudo", "dnf", "upgrade", "-y", "--refresh") &&
-      run_quiet_logged("sudo", "dnf", "autoremove", "-y")
+    run_retry(3, 5, "dnf", "upgrade", "-y", "--refresh") &&
+      run_priv_logged("dnf", "autoremove", "-y")
   else
     say "  Skipping native updates for '#{distro}'."
     true
@@ -2575,15 +2680,15 @@ def do_remove_orphans(distro, pms)
       say "  No orphan packages found."
       return true
     end
-    run_quiet_logged("sudo", "pacman", "-Rns", "--noconfirm", *orphans)
+    run_priv_logged("pacman", "-Rns", "--noconfirm", *orphans)
   when "debian"
     return false unless pms[:apt]
 
-    run_quiet_logged("sudo", "apt-get", "autoremove", "-y", "--purge")
+    run_priv_logged("apt-get", "autoremove", "-y", "--purge")
   when "fedora"
     return false unless pms[:dnf]
 
-    run_quiet_logged("sudo", "dnf", "autoremove", "-y")
+    run_priv_logged("dnf", "autoremove", "-y")
   else
     say "  Orphan package removal not applicable for '#{distro}'."
     true
@@ -2595,15 +2700,17 @@ def do_brew_updates(pms)
     say "  Homebrew not installed."
     return true
   end
-  if Process.euid.zero?
-    say "  Running as root; skipping Homebrew."
-    return true
+
+  brew_bin = resolve_brew_bin
+  unless brew_bin
+    warn_say "  Homebrew binary not found."
+    return false
   end
 
   pms[:brew] = true
-  run_retry(2, 5, "brew", "update") &&
-    run_retry(2, 5, "brew", "upgrade") &&
-    run_quiet_logged("brew", "autoremove")
+  run_retry(2, 5, brew_bin, "update", mode: :human) &&
+    run_retry(2, 5, brew_bin, "upgrade", mode: :human) &&
+    run_human_logged(brew_bin, "autoremove")
 end
 
 def do_flatpak(pms)
@@ -2613,10 +2720,10 @@ def do_flatpak(pms)
   end
 
   pms[:flatpak] = true
-  run_retry(2, 5, "flatpak", "update", "-y", "--noninteractive") &&
-    run_quiet_logged("flatpak", "repair", "--user") &&
-    (run_quiet_logged("flatpak", "uninstall", "--unused", "-y", "--force-remove", "--noninteractive") ||
-     run_quiet_logged("flatpak", "uninstall", "--unused", "-y", "--noninteractive"))
+  run_retry(2, 5, "flatpak", "update", "-y", "--noninteractive", mode: :human) &&
+    run_human_logged("flatpak", "repair", "--user") &&
+    (run_human_logged("flatpak", "uninstall", "--unused", "-y", "--force-remove", "--noninteractive") ||
+     run_human_logged("flatpak", "uninstall", "--unused", "-y", "--noninteractive"))
 end
 
 def do_snap(distro, pms, os_rel = {})
@@ -2625,14 +2732,14 @@ def do_snap(distro, pms, os_rel = {})
     return true
   end
 
-  ok = run_retry(2, 5, "sudo", "snap", "refresh")
+  ok = run_retry(2, 5, "snap", "refresh")
   out, st = Open3.capture2("snap", "list", "--all", err: File::NULL)
   if st.success?
     out.lines.each do |line|
       next unless line.include?("disabled")
 
       name, _, rev = line.split
-      run_quiet_logged("sudo", "snap", "remove", name, "--revision=#{rev}") if name && rev
+      run_priv_logged("snap", "remove", name, "--revision=#{rev}") if name && rev
     end
   end
   ok
@@ -2663,13 +2770,13 @@ def do_git_repos_update
   all_ok = true
   dirs.each do |name, path|
     unless File.exist?(File.join(path, ".git")) ||
-           run_quiet_logged("git", "-C", path, "rev-parse", "--is-inside-work-tree")
+           run_human_logged("git", "-C", path, "rev-parse", "--is-inside-work-tree")
       say "  === #{name} (not a git repo, skipping) ==="
       next
     end
 
     say "  === #{name} ==="
-    all_ok = false unless run_retry(2, 3, "git", "pull", chdir: path)
+    all_ok = false unless run_retry(2, 3, "git", "pull", chdir: path, mode: :human)
   end
   all_ok
 end
@@ -2678,15 +2785,15 @@ def do_cache_cleanup(distro, pms)
   ok = case distro
        when "debian"
          apt_ok = if pms[:apt]
-                    run_quiet_logged("sudo", "apt-get", "autoclean", "-y") &&
-                      run_quiet_logged("sudo", "apt-get", "clean")
+                    run_priv_logged("apt-get", "autoclean", "-y") &&
+                      run_priv_logged("apt-get", "clean")
                   else
                     true
                   end
          dpkg_ok = if pms[:dpkg]
                      out, st = Open3.capture2("dpkg", "-l", err: File::NULL)
                      rc = st.success? ? out.lines.select { |l| l.start_with?("rc") }.filter_map { |l| l.split[1] } : []
-                     rc.empty? ? true : run_quiet_logged("sudo", "dpkg", "--purge", *rc)
+                     rc.empty? ? true : run_priv_logged("dpkg", "--purge", *rc)
                    else
                      true
                    end
@@ -2694,29 +2801,30 @@ def do_cache_cleanup(distro, pms)
        when "arch"
          if pms[:pacman]
            if need_cmd("paccache", distro, pms)
-             run_quiet_logged("sudo", "paccache", "-rk2")
+             run_priv_logged("paccache", "-rk2")
            else
-             run_quiet_logged("sudo", "pacman", "-Sc", "--noconfirm")
+             run_priv_logged("pacman", "-Sc", "--noconfirm")
            end
          else
            true
          end
        when "fedora"
-         pms[:dnf] ? run_quiet_logged("sudo", "dnf", "clean", "all") : true
+         pms[:dnf] ? run_priv_logged("dnf", "clean", "all") : true
        else
          say "  Skipping native cache cleanup for '#{distro}'."
          true
        end
 
-  if brew_installed?(pms) && !Process.euid.zero?
-    ok = false unless run_quiet_logged("brew", "cleanup", "--prune=all")
+  if brew_installed?(pms)
+    brew_bin = resolve_brew_bin
+    ok = false unless brew_bin && run_human_logged(brew_bin, "cleanup", "--prune=all")
   end
   ok
 end
 
 def do_ldconfig
   if which("ldconfig")
-    run_quiet_logged("sudo", "ldconfig")
+    run_priv_logged("ldconfig")
   else
     say "  ldconfig not found; skipping."
     true
@@ -2727,8 +2835,8 @@ end
 def do_initramfs
   if which("update-initramfs")
     if stamp_stale?("initramfs")
-      ok = run_quiet_logged("sudo", "update-initramfs", "-u", "-k", "all") ||
-           run_quiet_logged("sudo", "update-initramfs", "-u")
+      ok = run_priv_logged("update-initramfs", "-u", "-k", "all") ||
+           run_priv_logged("update-initramfs", "-u")
       record_stamp!("initramfs") if ok
       ok
     else
@@ -2737,7 +2845,7 @@ def do_initramfs
     end
   elsif which("dracut")
     if stamp_stale?("initramfs")
-      ok = run_quiet_logged("sudo", "dracut", "--force", "--regenerate-all")
+      ok = run_priv_logged("dracut", "--force", "--regenerate-all")
       record_stamp!("initramfs") if ok
       ok
     else
@@ -2746,7 +2854,7 @@ def do_initramfs
     end
   elsif which("mkinitcpio")
     if stamp_stale?("initramfs")
-      ok = run_quiet_logged("sudo", "mkinitcpio", "-P")
+      ok = run_priv_logged("mkinitcpio", "-P")
       record_stamp!("initramfs") if ok
       ok
     else
@@ -2794,12 +2902,12 @@ def do_bootloader
   backup_config_file("/etc/default/grub")
   backup_config_file("/boot/grub/grub.cfg")
   if which("update-grub")
-    run_quiet_logged("sudo", "update-grub")
+    run_priv_logged("update-grub")
   elsif which("grub-mkconfig") && File.directory?("/boot/grub")
-    run_quiet_logged("sudo", "grub-mkconfig", "-o", "/boot/grub/grub.cfg")
+    run_priv_logged("grub-mkconfig", "-o", "/boot/grub/grub.cfg")
   elsif which("grub2-mkconfig")
     cfg = File.directory?("/boot/grub2") ? "/boot/grub2/grub.cfg" : "/boot/efi/EFI/fedora/grub.cfg"
-    run_quiet_logged("sudo", "grub2-mkconfig", "-o", cfg)
+    run_priv_logged("grub2-mkconfig", "-o", cfg)
   else
     say "  No supported bootloader generator found; skipping."
     true
@@ -2810,12 +2918,12 @@ def do_logs(distro, pms)
   ok = true
   if need_cmd("logrotate", distro, pms) && File.exist?("/etc/logrotate.conf")
     backup_config_file("/etc/logrotate.conf")
-    ok = false unless run_quiet_logged("sudo", "logrotate", "-f", "/etc/logrotate.conf")
+    ok = false unless run_priv_logged("logrotate", "-f", "/etc/logrotate.conf")
   end
 
   if which("journalctl")
-    ok = false unless run_quiet_logged("sudo", "journalctl", "--rotate") &&
-                      run_quiet_logged("sudo", "journalctl", "--vacuum-size=1M")
+    ok = false unless run_priv_logged("journalctl", "--rotate") &&
+                      run_priv_logged("journalctl", "--vacuum-size=1M")
   end
   ok
 end
@@ -2833,12 +2941,7 @@ def do_thumbnail_cleanup
     return true
   end
 
-  Dir.glob(File.join(thumbs, "*"), File::FNM_DOTMATCH).each do |entry|
-    next if %w[. ..].include?(File.basename(entry))
-
-    FileUtils.rm_rf(entry)
-  end
-  true
+  run_human_logged("find", thumbs, "-mindepth", "1", "-maxdepth", "2", "-exec", "rm", "-rf", "{}", "+")
 rescue StandardError => e
   log_line("Thumbnail cleanup error: #{e.message}")
   false
@@ -2863,14 +2966,13 @@ def do_bash_history_sort
   end
 
   backup_config_file(hist)
-  Tempfile.create("bash_history") do |tf|
-    run_quiet_logged("sort", "-u", "-o", tf.path, hist) && FileUtils.mv(tf.path, hist)
-  end
+  cmd = "tmp=$(mktemp) && sort -u #{hist.shellescape} > \"$tmp\" && mv \"$tmp\" #{hist.shellescape}"
+  run_human_logged("/bin/sh", "-c", cmd)
 end
 
 def do_filesystem_trim(distro, pms)
   if need_cmd("fstrim", distro, pms)
-    run_quiet_logged("sudo", "fstrim", "-av") || run_quiet_logged("sudo", "fstrim", "/")
+    run_priv_logged("fstrim", "-av") || run_priv_logged("fstrim", "/")
   else
     say "  fstrim not available; skipping."
     true
@@ -2884,7 +2986,7 @@ def do_drop_caches
     return true
   end
 
-  run_quiet_logged("sync") && run_quiet_logged("sudo", "sh", "-c", "echo 3 > #{drop_path.shellescape}")
+  run_quiet_logged("sync") && run_priv_logged("sh", "-c", "echo 3 > #{drop_path.shellescape}")
 end
 
 # put section headings and items into one flat list for scrolling
