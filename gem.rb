@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.14"
+SCRIPT_REVISION = "2026.12.12.15"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -37,8 +37,37 @@ DAY = 86_400
 RUN_STAMP = Time.now.strftime("%Y%m%d_%H%M%S")
 INSTALLED_CMDS = {}
 
-BACKUP_DIR = File.expand_path("~/backup")
-LOGS_DIR = File.expand_path("~/logs")
+def resolve_initial_home_dir
+  caller_name = ENV["GEM_RUBY_CALLER_USER"].to_s.strip
+  caller_name = ENV["SUDO_USER"].to_s.strip if caller_name.empty?
+  if !caller_name.empty? && caller_name != SERVICE_USER && caller_name != "root"
+    begin
+      return Etc.getpwnam(caller_name).dir
+    rescue ArgumentError
+      # fall back below
+    end
+  end
+
+  env_home = ENV["HOME"].to_s.strip
+  if !env_home.empty? && env_home != "/home/#{SERVICE_USER}"
+    return env_home
+  end
+
+  begin
+    pw = Etc.getpwuid(Process.uid)
+    return pw.dir if pw && pw.name != SERVICE_USER && !pw.dir.to_s.empty?
+  rescue ArgumentError, TypeError
+    # fall back below
+  end
+
+  File.expand_path("~")
+end
+
+INITIAL_HOME_DIR = resolve_initial_home_dir
+ENV["HOME"] = INITIAL_HOME_DIR unless INITIAL_HOME_DIR.to_s.empty?
+
+BACKUP_DIR = File.join(INITIAL_HOME_DIR, "backup")
+LOGS_DIR = File.join(INITIAL_HOME_DIR, "logs")
 STAMPS_DIR = File.join(LOGS_DIR, ".stamps")
 FileUtils.mkdir_p(BACKUP_DIR)
 FileUtils.mkdir_p(LOGS_DIR)
@@ -88,6 +117,19 @@ def target_non_root_user
   candidate
 end
 
+def caller_home_dir
+  u = target_non_root_user
+  if u && !u.empty?
+    begin
+      return Etc.getpwnam(u).dir
+    rescue ArgumentError
+      # fall back below
+    end
+  end
+
+  INITIAL_HOME_DIR
+end
+
 def active_sudo_users
   [SERVICE_USER, target_non_root_user].compact.map(&:strip).reject(&:empty?).uniq
 end
@@ -132,13 +174,14 @@ def maybe_exec_as_service_user
 
   ruby_bin = find_cmd_path("ruby", "/usr/bin/ruby")
   caller_user = target_non_root_user
+  home_dir = caller_home_dir
   env_override = {
     "GEM_RUBY_AS_SERVICE_USER" => "1"
   }
   env_override["GEM_RUBY_CALLER_USER"] = caller_user if caller_user && !caller_user.empty?
-  env_override["HOME"] = ENV["HOME"] if ENV["HOME"] && !ENV["HOME"].empty?
+  env_override["HOME"] = home_dir if home_dir && !home_dir.empty?
 
-  exec(env_override, "sudo", "-n", "-u", SERVICE_USER, ruby_bin, script_path, *ARGV)
+  exec(env_override, "sudo", "-n", "-H", "-u", SERVICE_USER, ruby_bin, script_path, *ARGV)
 rescue StandardError => e
   warn_say "Service-user re-exec skipped: #{e.message}"
 end
@@ -1641,7 +1684,7 @@ def do_build_yay_arch(distro, pms)
     return true
   end
 
-  build_root = File.expand_path("~/build")
+  build_root = File.join(caller_home_dir, "build")
   FileUtils.mkdir_p(build_root)
   yay_dir = File.join(build_root, "yay")
 
@@ -2429,7 +2472,7 @@ def do_git_repos_update
     return true
   end
 
-  build_dir = File.expand_path("~/build")
+  build_dir = File.join(caller_home_dir, "build")
   unless File.directory?(build_dir)
     say "  Directory #{build_dir} does not exist; skipping."
     return true
@@ -2606,7 +2649,7 @@ def do_logs(distro, pms)
 end
 
 def do_thumbnail_cleanup
-  home = ENV["HOME"].to_s
+  home = caller_home_dir.to_s
   if home.empty?
     say "  HOME not set; skipping thumbnail cleanup."
     return true
@@ -2630,7 +2673,7 @@ rescue StandardError => e
 end
 
 def do_bash_history_sort
-  home = ENV["HOME"].to_s
+  home = caller_home_dir.to_s
   if home.empty?
     say "  HOME not set; skipping bash history sort."
     return true
