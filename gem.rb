@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.17"
+SCRIPT_REVISION = "2026.12.12.18"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -63,15 +63,61 @@ def resolve_initial_home_dir
   File.expand_path("~")
 end
 
+def ensure_dir_for_service_user(dir_path)
+  return false if dir_path.to_s.empty?
+
+  if File.directory?(dir_path) && File.writable?(dir_path)
+    return true
+  end
+
+  if Process.euid.zero?
+    FileUtils.mkdir_p(dir_path)
+    begin
+      pw = Etc.getpwnam(SERVICE_USER)
+      FileUtils.chown(pw.uid, pw.gid, dir_path)
+    rescue ArgumentError
+      # service user may not exist yet
+    end
+    return File.directory?(dir_path)
+  end
+
+  # Only use sudo if the directory is missing or not writable by the current process
+  need_mkdir = !File.directory?(dir_path)
+  if need_mkdir
+    return false unless system("sudo", "mkdir", "-p", dir_path, out: File::NULL, err: File::NULL)
+  end
+
+  unless File.writable?(dir_path)
+    owner_spec = begin
+      pw = Etc.getpwnam(SERVICE_USER)
+      grp = Etc.getgrgid(pw.gid).name rescue pw.gid.to_s
+      "#{pw.uid}:#{grp}"
+    rescue ArgumentError
+      SERVICE_USER
+    end
+
+    if system("sudo", "id", SERVICE_USER, out: File::NULL, err: File::NULL)
+      system("sudo", "chown", owner_spec, dir_path, out: File::NULL, err: File::NULL) ||
+        system("sudo", "chmod", "0775", dir_path, out: File::NULL, err: File::NULL)
+    else
+      system("sudo", "chmod", "0777", dir_path, out: File::NULL, err: File::NULL)
+    end
+  end
+
+  File.directory?(dir_path)
+rescue StandardError
+  false
+end
+
 INITIAL_HOME_DIR = resolve_initial_home_dir
 ENV["HOME"] = INITIAL_HOME_DIR unless INITIAL_HOME_DIR.to_s.empty?
 
 BACKUP_DIR = File.join(INITIAL_HOME_DIR, "backup")
 LOGS_DIR = File.join(INITIAL_HOME_DIR, "logs")
 STAMPS_DIR = File.join(LOGS_DIR, ".stamps")
-FileUtils.mkdir_p(BACKUP_DIR)
-FileUtils.mkdir_p(LOGS_DIR)
-FileUtils.mkdir_p(STAMPS_DIR)
+ensure_dir_for_service_user(BACKUP_DIR)
+ensure_dir_for_service_user(LOGS_DIR)
+ensure_dir_for_service_user(STAMPS_DIR)
 
 def find_cmd_path(cmd, fallback = nil)
   return fallback if cmd.to_s.empty?
@@ -825,7 +871,7 @@ end
 def backup_config_file(path)
   return nil unless path && File.exist?(path)
 
-  FileUtils.mkdir_p(BACKUP_DIR)
+  ensure_dir_for_service_user(BACKUP_DIR)
   stamp = Time.now.strftime("%Y%m%d_%H%M%S")
   safe_rel = path.sub(/\A\//, "").tr("/", "_")
   dest = File.join(BACKUP_DIR, "#{safe_rel}.#{stamp}.bak")
@@ -863,7 +909,7 @@ rescue StandardError
 end
 
 def record_stamp!(key)
-  FileUtils.mkdir_p(STAMPS_DIR)
+  ensure_dir_for_service_user(STAMPS_DIR)
   File.write(stamp_file_path(key), "#{NOW}\n")
 rescue StandardError
   nil
@@ -1742,7 +1788,7 @@ def do_build_yay_arch(distro, pms)
   end
 
   build_root = File.join(caller_home_dir, "build")
-  FileUtils.mkdir_p(build_root)
+  ensure_dir_for_service_user(build_root)
   yay_dir = File.join(build_root, "yay")
 
   if Dir.exist?(File.join(yay_dir, ".git"))
