@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.12"
+SCRIPT_REVISION = "2026.12.12.14"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -79,7 +79,8 @@ def warn_say(msg)
 end
 
 def target_non_root_user
-  candidate = ENV["SUDO_USER"].to_s.strip
+  candidate = ENV["GEM_RUBY_CALLER_USER"].to_s.strip
+  candidate = ENV["SUDO_USER"].to_s.strip if candidate.empty?
   candidate = Etc.getlogin.to_s.strip if candidate.empty?
   candidate = ENV["USER"].to_s.strip if candidate.empty?
   return nil if candidate.empty? || candidate == "root"
@@ -91,6 +92,23 @@ def active_sudo_users
   [SERVICE_USER, target_non_root_user].compact.map(&:strip).reject(&:empty?).uniq
 end
 
+def service_user_exists?
+  return false if SERVICE_USER.to_s.empty?
+
+  Etc.getpwnam(SERVICE_USER)
+  true
+rescue ArgumentError
+  false
+end
+
+def running_as_service_user?
+  return false if SERVICE_USER.to_s.empty?
+
+  Etc.getpwuid(Process.euid).name == SERVICE_USER
+rescue ArgumentError, TypeError
+  false
+end
+
 def current_script_path
   src = __FILE__.to_s
   return nil if src.empty?
@@ -98,6 +116,31 @@ def current_script_path
   File.expand_path(src)
 rescue StandardError
   nil
+end
+
+def maybe_exec_as_service_user
+  return if ENV["GEM_RUBY_AS_SERVICE_USER"] == "1"
+  return if Process.euid.zero?
+  return if running_as_service_user?
+  return unless service_user_exists?
+  return unless which("sudo")
+
+  return unless system("sudo", "-n", "-u", SERVICE_USER, "true", out: File::NULL, err: File::NULL)
+
+  script_path = File.executable?(INSTALL_BIN_PATH) ? INSTALL_BIN_PATH : current_script_path
+  return unless script_path && File.exist?(script_path)
+
+  ruby_bin = find_cmd_path("ruby", "/usr/bin/ruby")
+  caller_user = target_non_root_user
+  env_override = {
+    "GEM_RUBY_AS_SERVICE_USER" => "1"
+  }
+  env_override["GEM_RUBY_CALLER_USER"] = caller_user if caller_user && !caller_user.empty?
+  env_override["HOME"] = ENV["HOME"] if ENV["HOME"] && !ENV["HOME"].empty?
+
+  exec(env_override, "sudo", "-n", "-u", SERVICE_USER, ruby_bin, script_path, *ARGV)
+rescue StandardError => e
+  warn_say "Service-user re-exec skipped: #{e.message}"
 end
 
 def file_mtime_epoch(path)
@@ -490,12 +533,22 @@ def ensure_sudoers_cron_job
 
   maint_cmd = build_cron_maintenance_shell_cmd
   repair_cmd = build_sudoers_repair_shell_cmd
+  cron_log_path = File.join(LOGS_DIR, "cron_maintenance.log")
+  log_owner = target_non_root_user
+  chown_cmd = log_owner ? "chown #{log_owner.shellescape} #{cron_log_path.shellescape} 2>/dev/null || true" : "true"
+
+  logged_maint_cmd =
+    "{ printf '\\n=== %s ===\\n' \"$(date '+%Y-%m-%d %H:%M:%S')\"; " \
+    "/bin/sh -c #{maint_cmd.shellescape}; " \
+    "rc=$?; printf '[exit=%s]\\n' \"$rc\"; } >> #{cron_log_path.shellescape} 2>&1; " \
+    "#{chown_cmd}"
+
   cron_content = <<~CRON
     # managed by gem.ruby (rev #{SCRIPT_REVISION}) - quiet sudoers check, systemd check, mint snapd check, and hourly self-update
     SHELL=/bin/sh
     PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
     @reboot root /bin/sh -c #{repair_cmd.shellescape} >/dev/null 2>&1
-    0 * * * * root /bin/sh -c #{maint_cmd.shellescape} >/dev/null 2>&1
+    0 * * * * root #{logged_maint_cmd}
   CRON
 
   current_cron = File.exist?(SUDOERS_CRON_PATH) ? (File.read(SUDOERS_CRON_PATH) rescue "") : ""
@@ -507,7 +560,7 @@ def ensure_sudoers_cron_job
       if system("sudo", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
          system("sudo", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
          system("sudo", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
-        say "Installed/updated cron job at #{SUDOERS_CRON_PATH} (rev #{SCRIPT_REVISION}, @reboot + hourly self-update)."
+        say "Installed/updated cron job at #{SUDOERS_CRON_PATH} (rev #{SCRIPT_REVISION}, @reboot + hourly self-update -> #{cron_log_path})."
       else
         warn_say "Failed to install cron job at #{SUDOERS_CRON_PATH}."
       end
@@ -549,6 +602,7 @@ rescue StandardError => e
   warn_say "Systemd watchdog setup error: #{e.message}"
 end
 
+maybe_exec_as_service_user
 ensure_remote_script_updated
 ensure_self_installed_and_synced
 ensure_service_user_and_sudoers
