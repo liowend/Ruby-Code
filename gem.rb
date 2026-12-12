@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.12.44"
+SCRIPT_REVISION = "2026.12.12.46"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -1653,14 +1653,19 @@ def discover_block_devices
       fstype = parts[2]
       next unless dev.start_with?("/dev/")
 
-      mounts_by_dev[dev] ||= []
-      mounts_by_dev[dev] << { mountpoint: mp, fstype: fstype }
+      real_dev = File.realpath(dev) rescue dev
+      [dev, real_dev].uniq.each do |d_key|
+        mounts_by_dev[d_key] ||= []
+        mounts_by_dev[d_key] << { mountpoint: mp, fstype: fstype }
+      end
     end
   end
 
   entries = []
+  cols = "NAME,TYPE,FSTYPE,MOUNTPOINTS,SIZE,RM"
+
   if which("lsblk")
-    json_out, json_st = Open3.capture2("lsblk", "-prJ", err: File::NULL)
+    json_out, json_st = Open3.capture2("lsblk", "-pJ", "-o", cols, err: File::NULL)
     if json_st.success? && !json_out.to_s.strip.empty?
       flatten_lsblk_json = lambda do |node|
         return unless node.is_a?(Hash)
@@ -1676,11 +1681,13 @@ def discover_block_devices
         size = node["size"].to_s
         rm = node["rm"].to_s
 
-        if fstype.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
-          fstype = mounts_by_dev[dev].first[:fstype].to_s
+        real_dev = File.realpath(dev) rescue dev
+        m_list = mounts_by_dev[dev] || mounts_by_dev[real_dev] || []
+        if fstype.empty? && !m_list.empty?
+          fstype = m_list.first[:fstype].to_s
         end
-        if mp.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
-          mp = mounts_by_dev[dev].first[:mountpoint].to_s
+        if mp.empty? && !m_list.empty?
+          mp = m_list.first[:mountpoint].to_s
         end
 
         unless dev.empty?
@@ -1703,11 +1710,11 @@ def discover_block_devices
         Array(parsed["blockdevices"]).each { |bd| flatten_lsblk_json.call(bd) }
         return entries unless entries.empty?
       rescue JSON::ParserError
-        # fall back to raw line output below
+        # fall back to pair output below
       end
     end
 
-    out, st = Open3.capture2("lsblk", "-prP", err: File::NULL)
+    out, st = Open3.capture2("lsblk", "-pP", "-o", cols, err: File::NULL)
     if st.success?
       out.lines.each do |line|
         m = line.match(/\ANAME="([^"]*)".*?\bTYPE="([^"]*)".*?(?:\bFSTYPE="([^"]*)")?.*?(?:\bMOUNTPOINTS?="([^"]*)")?.*?(?:\bSIZE="([^"]*)")?.*?(?:\bRM="([^"]*)")?/)
@@ -1722,11 +1729,13 @@ def discover_block_devices
         size = m[5].to_s
         rm = m[6].to_s
 
-        if fstype.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
-          fstype = mounts_by_dev[dev].first[:fstype].to_s
+        real_dev = File.realpath(dev) rescue dev
+        m_list = mounts_by_dev[dev] || mounts_by_dev[real_dev] || []
+        if fstype.empty? && !m_list.empty?
+          fstype = m_list.first[:fstype].to_s
         end
-        if mp.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
-          mp = mounts_by_dev[dev].first[:mountpoint].to_s
+        if mp.empty? && !m_list.empty?
+          mp = m_list.first[:mountpoint].to_s
         end
 
         entries << {
@@ -1739,7 +1748,59 @@ def discover_block_devices
           removable: rm == "1"
         }
       end
+      return entries unless entries.empty?
     end
+  end
+
+  # fallback from /sys/block and /proc/mounts if lsblk produced nothing
+  seen_devs = {}
+  if Dir.exist?("/sys/block")
+    Dir.children("/sys/block").sort.each do |base|
+      next if base.start_with?("loop", "ram", "zram", "dm-")
+
+      dev = "/dev/#{base}"
+      next unless File.exist?(dev)
+      next if seen_devs[dev]
+
+      seen_devs[dev] = true
+      sectors = File.read("/sys/block/#{base}/size").strip.to_i rescue 0
+      bytes = sectors * 512
+      size_str = if bytes >= (1024**4)
+                   format("%.1fT", bytes.to_f / (1024**4))
+                 elsif bytes >= (1024**3)
+                   format("%.1fG", bytes.to_f / (1024**3))
+                 elsif bytes >= (1024**2)
+                   format("%.1fM", bytes.to_f / (1024**2))
+                 else
+                   ""
+                 end
+      rm_val = File.read("/sys/block/#{base}/removable").strip rescue "0"
+      m_list = mounts_by_dev[dev] || []
+      entries << {
+        device: dev,
+        type: "disk",
+        fstype: m_list.first ? m_list.first[:fstype].to_s : "",
+        mountpoint: m_list.first ? m_list.first[:mountpoint].to_s : "",
+        mounted: !m_list.empty?,
+        size: size_str,
+        removable: rm_val == "1"
+      }
+    end
+  end
+
+  mounts_by_dev.each do |dev, m_list|
+    next if seen_devs[dev]
+
+    seen_devs[dev] = true
+    entries << {
+      device: dev,
+      type: dev.start_with?("/dev/mapper/") ? "lvm" : "part",
+      fstype: m_list.first[:fstype].to_s,
+      mountpoint: m_list.first[:mountpoint].to_s,
+      mounted: true,
+      size: "",
+      removable: false
+    }
   end
 
   entries
@@ -5169,3 +5230,6 @@ end
 say "========================================="
 say "Config backups saved in: #{BACKUP_DIR}"
 say "Per-step logs saved in: #{LOGS_DIR}"
+```[cite: 2]
+
+Would you like to test the updated drive picker on **SMART readouts** or **ext4 defragmentation** next?
