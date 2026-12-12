@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # Easy-to-edit script revision number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.7"
+SCRIPT_REVISION = "2026.12.12.8"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -247,7 +247,6 @@ def sudoers_rule_content
   script_paths = [INSTALL_BIN_PATH, current_script_path].compact.uniq
   env_bin = find_cmd_path("env", "/usr/bin/env")
   ruby_bin = find_cmd_path("ruby", "/usr/bin/ruby")
-  visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
 
   cmds = []
   script_paths.each do |p|
@@ -255,12 +254,10 @@ def sudoers_rule_content
     cmds << "#{env_bin} ruby #{p}"
     cmds << "#{ruby_bin} #{p}"
   end
-  cmds << "#{visudo_bin} -c*"
 
   allowed_cmds = cmds.uniq.join(", ")
   lines = ["# Managed by gem.ruby (rev #{SCRIPT_REVISION})"]
   users.each do |u|
-    lines << "Defaults:#{u} !requiretty"
     lines << "#{u} ALL=(ALL) NOPASSWD: #{allowed_cmds}"
   end
   "#{lines.join("\n")}\n"
@@ -361,7 +358,7 @@ def build_sudoers_repair_shell_cmd
   escaped_visudo = find_cmd_path("visudo", "/usr/sbin/visudo").shellescape
 
   user_blocks = [escaped_user, escaped_invoking].compact.uniq.map do |u_esc|
-    "printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD: %s, /usr/bin/env ruby %s, /usr/bin/ruby %s, %s -c*\\n' #{u_esc} #{u_esc} #{escaped_bin} #{escaped_bin} #{escaped_bin} #{escaped_visudo} >> \"$tmp\""
+    "printf '%s ALL=(ALL) NOPASSWD: %s, /usr/bin/env ruby %s, /usr/bin/ruby %s\\n' #{u_esc} #{escaped_bin} #{escaped_bin} #{escaped_bin} >> \"$tmp\""
   end.join("; ")
 
   "id #{escaped_user} >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
