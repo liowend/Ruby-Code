@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.13.51"
+SCRIPT_REVISION = "2026.12.13.52"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -2485,10 +2485,11 @@ def update_pip_for_scope(pip_cmd, scope)
 
   say "  Upgrading #{pkgs.length} #{scope} pip package(s): #{pkgs.join(', ')}..."
   if scope == :user
-    run_retry(2, 5, pip_cmd, "install", "--user", "-U", *pkgs, mode: :human)
+    run_retry(2, 5, pip_cmd, "install", "--user", "--break-system-packages", "-U", *pkgs, mode: :human) ||
+      run_retry(2, 5, pip_cmd, "install", "--user", "-U", *pkgs, mode: :human)
   else
-    run_retry(2, 5, pip_cmd, "install", "-U", *pkgs, mode: :priv) ||
-      run_retry(2, 5, pip_cmd, "install", "--break-system-packages", "-U", *pkgs, mode: :priv)
+    run_retry(2, 5, pip_cmd, "install", "--break-system-packages", "-U", *pkgs, mode: :priv) ||
+      run_retry(2, 5, pip_cmd, "install", "-U", *pkgs, mode: :priv)
   end
 end
 
