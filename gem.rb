@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.18"
+SCRIPT_REVISION = "2026.12.12.19"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -80,6 +80,8 @@ def ensure_dir_for_service_user(dir_path)
     end
     return File.directory?(dir_path)
   end
+
+  return false if running_as_service_user?
 
   # Only use sudo if the directory is missing or not writable by the current process
   need_mkdir = !File.directory?(dir_path)
@@ -207,8 +209,8 @@ def ensure_service_user_home_dir
 
   home_dir = service_user_home_dir
   return true if Dir.exist?(home_dir)
-
-  return false unless which("sudo")
+  return false if running_as_service_user?
+  return false unless Process.euid.zero? || which("sudo")
 
   pw = begin
     Etc.getpwnam(SERVICE_USER)
@@ -228,12 +230,20 @@ def ensure_service_user_home_dir
                end
 
   say "Ensuring home directory #{home_dir} exists for #{SERVICE_USER}..."
-  if system("sudo", "mkdir", "-p", home_dir, out: File::NULL, err: File::NULL) &&
-     system("sudo", "chown", "-R", owner_spec, home_dir, out: File::NULL, err: File::NULL)
+  ok = if Process.euid.zero?
+         FileUtils.mkdir_p(home_dir)
+         FileUtils.chown_R(pw ? pw.uid : SERVICE_USER, pw ? pw.gid : SERVICE_USER, home_dir)
+         true
+       else
+         system("sudo", "mkdir", "-p", home_dir, out: File::NULL, err: File::NULL) &&
+           system("sudo", "chown", "-R", owner_spec, home_dir, out: File::NULL, err: File::NULL)
+       end
+
+  if ok
     say "Created #{home_dir} (owner: #{owner_spec})."
     true
   else
-    warn_say "Failed to create or set ownership on #{home_dir} via sudo."
+    warn_say "Failed to create or set ownership on #{home_dir}."
     false
   end
 rescue StandardError => e
@@ -361,14 +371,22 @@ end
 
 def install_script_bytes(bytes, target_path)
   return false if target_path.to_s.empty?
+  return false if running_as_service_user? && !File.writable?(target_path)
 
   Tempfile.create("gem_ruby_write") do |tf|
     tf.binmode
     tf.write(bytes)
     tf.flush
-    system("sudo", "mkdir", "-p", File.dirname(target_path), out: File::NULL, err: File::NULL)
-    system("sudo", "cp", tf.path, target_path, out: File::NULL, err: File::NULL) &&
-      system("sudo", "chmod", "0755", target_path, out: File::NULL, err: File::NULL)
+    if Process.euid.zero?
+      FileUtils.mkdir_p(File.dirname(target_path))
+      FileUtils.cp(tf.path, target_path)
+      File.chmod(0o755, target_path)
+      true
+    else
+      system("sudo", "mkdir", "-p", File.dirname(target_path), out: File::NULL, err: File::NULL) &&
+        system("sudo", "cp", tf.path, target_path, out: File::NULL, err: File::NULL) &&
+        system("sudo", "chmod", "0755", target_path, out: File::NULL, err: File::NULL)
+    end
   end
 end
 
@@ -476,8 +494,13 @@ def sudoers_valid_file?(path)
   visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
   return true unless File.executable?(visudo_bin)
 
-  _, st = Open3.capture2e("sudo", visudo_bin, "-c", "-f", path)
-  st.success?
+  st = if Process.euid.zero?
+         system(visudo_bin, "-c", "-f", path, out: File::NULL, err: File::NULL)
+       else
+         _, status = Open3.capture2e("sudo", visudo_bin, "-c", "-f", path)
+         status.success?
+       end
+  !!st
 rescue StandardError
   false
 end
@@ -505,43 +528,62 @@ rescue StandardError
 end
 
 def write_validated_sudoers_file(raw_content)
+  return false if running_as_service_user?
+
   visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
-  cp_bin = find_cmd_path("cp", "/bin/cp")
-  chmod_bin = find_cmd_path("chmod", "/bin/chmod")
-  chown_bin = find_cmd_path("chown", "/bin/chown")
 
   Tempfile.create("gem_ruby_sudoers") do |tf|
     tf.write(raw_content)
     tf.flush
-    unless system("sudo", chmod_bin, "0440", tf.path, out: File::NULL, err: File::NULL)
-      warn_say "  Failed to chmod temporary sudoers file #{tf.path}."
-      return false
-    end
+    File.chmod(0o440, tf.path)
 
     if File.executable?(visudo_bin)
-      visudo_out, visudo_st = Open3.capture2e("sudo", visudo_bin, "-c", "-f", tf.path)
+      visudo_out, visudo_st = if Process.euid.zero?
+                                Open3.capture2e(visudo_bin, "-c", "-f", tf.path)
+                              else
+                                Open3.capture2e("sudo", visudo_bin, "-c", "-f", tf.path)
+                              end
       unless visudo_st.success?
         warn_say "  visudo validation failed: #{visudo_out.strip}"
         return false
       end
     end
 
-    unless system("sudo", cp_bin, tf.path, SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
-           system("sudo", chmod_bin, "0440", SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
-           system("sudo", chown_bin, "root:root", SUDOERS_PATH, out: File::NULL, err: File::NULL)
-      warn_say "  Failed to copy/set permissions/ownership on #{SUDOERS_PATH} (check sudo access)."
-      return false
+    if Process.euid.zero?
+      FileUtils.mkdir_p(File.dirname(SUDOERS_PATH))
+      FileUtils.cp(tf.path, SUDOERS_PATH)
+      File.chmod(0o440, SUDOERS_PATH)
+      FileUtils.chown("root", "root", SUDOERS_PATH)
+      true
+    else
+      unless system("sudo", "mkdir", "-p", File.dirname(SUDOERS_PATH), out: File::NULL, err: File::NULL) &&
+             system("sudo", "cp", tf.path, SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+             system("sudo", "chmod", "0440", SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+             system("sudo", "chown", "root:root", SUDOERS_PATH, out: File::NULL, err: File::NULL)
+        warn_say "  Failed to copy/set permissions/ownership on #{SUDOERS_PATH} (check sudo access)."
+        return false
+      end
+      true
     end
-
-    true
   end
+rescue StandardError => e
+  warn_say "  Failed to write sudoers file #{SUDOERS_PATH}: #{e.message}"
+  false
 end
 
 def ensure_service_user_and_sudoers
+  return if running_as_service_user?
+
   unless system("id", SERVICE_USER, out: File::NULL, err: File::NULL)
     say "Creating dedicated user '#{SERVICE_USER}'..."
-    if system("sudo", "useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
-       system("sudo", "useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+    created = if Process.euid.zero?
+                system("useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
+                  system("useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+              else
+                system("sudo", "useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
+                  system("sudo", "useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+              end
+    if created
       say "Created user '#{SERVICE_USER}'."
     else
       warn_say "Failed to create user '#{SERVICE_USER}'."
@@ -671,6 +713,8 @@ def build_cron_maintenance_shell_cmd
 end
 
 def ensure_sudoers_cron_job
+  return if running_as_service_user?
+
   unless cron_available?
     warn_say "No cron daemon/directory detected; skipping cron job setup."
     return
@@ -701,10 +745,19 @@ def ensure_sudoers_cron_job
     Tempfile.create("gem_ruby_cron") do |tf|
       tf.write(cron_content)
       tf.flush
-      system("sudo", "mkdir", "-p", File.dirname(SUDOERS_CRON_PATH), out: File::NULL, err: File::NULL)
-      if system("sudo", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
-         system("sudo", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
-         system("sudo", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
+      installed = if Process.euid.zero?
+                    FileUtils.mkdir_p(File.dirname(SUDOERS_CRON_PATH))
+                    FileUtils.cp(tf.path, SUDOERS_CRON_PATH)
+                    File.chmod(0o644, SUDOERS_CRON_PATH)
+                    FileUtils.chown("root", "root", SUDOERS_CRON_PATH)
+                    true
+                  else
+                    system("sudo", "mkdir", "-p", File.dirname(SUDOERS_CRON_PATH), out: File::NULL, err: File::NULL) &&
+                      system("sudo", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
+                      system("sudo", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
+                      system("sudo", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
+                  end
+      if installed
         say "Installed/updated cron job at #{SUDOERS_CRON_PATH} (rev #{SCRIPT_REVISION}, @reboot + hourly self-update -> #{cron_log_path})."
       else
         warn_say "Failed to install cron job at #{SUDOERS_CRON_PATH}."
@@ -717,6 +770,7 @@ end
 
 def ensure_sudoers_watchdog_service
   ensure_sudoers_cron_job
+  return if running_as_service_user?
   return unless systemd_available?
 
   unit_content = sudoers_service_unit_content
@@ -727,21 +781,36 @@ def ensure_sudoers_watchdog_service
     Tempfile.create("gem_ruby_service") do |tf|
       tf.write(unit_content)
       tf.flush
-      if system("sudo", "cp", tf.path, SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL) &&
-         system("sudo", "chmod", "0644", SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL)
-        system("sudo", "systemctl", "daemon-reload", out: File::NULL, err: File::NULL)
+      if Process.euid.zero?
+        FileUtils.mkdir_p(File.dirname(SUDOERS_SERVICE_PATH))
+        FileUtils.cp(tf.path, SUDOERS_SERVICE_PATH)
+        File.chmod(0o644, SUDOERS_SERVICE_PATH)
+        system("systemctl", "daemon-reload", out: File::NULL, err: File::NULL)
+      else
+        if system("sudo", "cp", tf.path, SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL) &&
+           system("sudo", "chmod", "0644", SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL)
+          system("sudo", "systemctl", "daemon-reload", out: File::NULL, err: File::NULL)
+        end
       end
     end
   end
 
   enabled = system("systemctl", "is-enabled", "--quiet", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
   unless enabled
-    system("sudo", "systemctl", "enable", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    if Process.euid.zero?
+      system("systemctl", "enable", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    else
+      system("sudo", "systemctl", "enable", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    end
   end
 
   active = system("systemctl", "is-active", "--quiet", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
   if !active || unit_changed
-    system("sudo", "systemctl", "start", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    if Process.euid.zero?
+      system("systemctl", "start", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    else
+      system("sudo", "systemctl", "start", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+    end
   end
 rescue StandardError => e
   warn_say "Systemd watchdog setup error: #{e.message}"
@@ -875,8 +944,8 @@ def backup_config_file(path)
   stamp = Time.now.strftime("%Y%m%d_%H%M%S")
   safe_rel = path.sub(/\A\//, "").tr("/", "_")
   dest = File.join(BACKUP_DIR, "#{safe_rel}.#{stamp}.bak")
-  if system("sudo", "cp", "-a", path, dest, out: File::NULL, err: File::NULL) ||
-     (File.readable?(path) && FileUtils.cp(path, dest, preserve: true))
+  if (File.readable?(path) && FileUtils.cp(path, dest, preserve: true)) ||
+     (!running_as_service_user? && system("sudo", "cp", "-a", path, dest, out: File::NULL, err: File::NULL))
     log_line("Backed up '#{path}' -> '#{dest}'")
     say "  Backed up #{path} -> #{dest}"
     return dest
@@ -2458,7 +2527,7 @@ def do_pkg_updates(distro, pms, is_mint = false)
         run_quiet_logged("sudo", "rm", "-f", lf) if File.exist?(lf) && !run_quiet_logged("sudo", "fuser", lf)
       end
     else
-      locks.each { |lf| run_quiet_logged("sudo", "rm", "-f", lf) if File.exist?(lf) }
+      locks.each { |lf| run_quiet_logged("sudo", "rm", "-f", lf) }
     end
 
     if is_mint
