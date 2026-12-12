@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.22"
+SCRIPT_REVISION = "2026.12.12.23"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -171,7 +171,6 @@ end
 
 def can_run_privileged_cmd?
   return true if Process.euid.zero?
-  return false if running_as_service_user?
   return false unless which("sudo")
 
   system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
@@ -205,7 +204,6 @@ def ensure_dir_for_service_user(dir_path)
     return File.directory?(dir_path)
   end
 
-  return false if running_as_service_user?
   return false unless can_run_privileged_cmd?
 
   need_mkdir = !File.directory?(dir_path)
@@ -214,19 +212,16 @@ def ensure_dir_for_service_user(dir_path)
   end
 
   unless File.writable?(dir_path)
-    owner_spec = begin
-      pw = Etc.getpwnam(SERVICE_USER)
-      grp = Etc.getgrgid(pw.gid).name rescue pw.gid.to_s
-      "#{pw.uid}:#{grp}"
-    rescue ArgumentError
-      SERVICE_USER
-    end
-
-    if system("sudo", "-n", "id", SERVICE_USER, out: File::NULL, err: File::NULL)
-      system("sudo", "-n", "chown", owner_spec, dir_path, out: File::NULL, err: File::NULL) ||
-        system("sudo", "-n", "chmod", "0775", dir_path, out: File::NULL, err: File::NULL)
-    else
-      system("sudo", "-n", "chmod", "0777", dir_path, out: File::NULL, err: File::NULL)
+    owner_user = target_non_root_user || INITIAL_USER
+    if owner_user && !owner_user.empty? && owner_user != "root"
+      begin
+        pw = Etc.getpwnam(owner_user)
+        grp = Etc.getgrgid(pw.gid).name rescue pw.gid.to_s
+        system("sudo", "-n", "chown", "#{pw.uid}:#{grp}", dir_path, out: File::NULL, err: File::NULL) ||
+          system("sudo", "-n", "chmod", "0775", dir_path, out: File::NULL, err: File::NULL)
+      rescue ArgumentError
+        system("sudo", "-n", "chmod", "0777", dir_path, out: File::NULL, err: File::NULL)
+      end
     end
   end
 
@@ -273,7 +268,6 @@ def ensure_service_user_home_dir
 
   home_dir = service_user_home_dir
   return true if Dir.exist?(home_dir)
-  return false if running_as_service_user?
   return false unless Process.euid.zero? || can_run_privileged_cmd?
 
   pw = begin
@@ -322,34 +316,6 @@ def current_script_path
   File.expand_path(src)
 rescue StandardError
   nil
-end
-
-def maybe_exec_as_service_user
-  return if ENV["GEM_RUBY_AS_SERVICE_USER"] == "1"
-  return if Process.euid.zero?
-  return if running_as_service_user?
-  return unless service_user_exists?
-  return unless which("sudo")
-
-  return unless system("sudo", "-n", "-u", SERVICE_USER, "true", out: File::NULL, err: File::NULL)
-
-  ensure_self_installed_and_synced
-  ensure_service_user_home_dir
-  script_path = File.executable?(INSTALL_BIN_PATH) ? INSTALL_BIN_PATH : current_script_path
-  return unless script_path && File.exist?(script_path)
-
-  ruby_bin = find_cmd_path("ruby", "/usr/bin/ruby")
-  caller_user = target_non_root_user
-  home_dir = caller_home_dir
-  env_override = {
-    "GEM_RUBY_AS_SERVICE_USER" => "1"
-  }
-  env_override["GEM_RUBY_CALLER_USER"] = caller_user if caller_user && !caller_user.empty?
-  env_override["HOME"] = home_dir if home_dir && !home_dir.empty?
-
-  exec(env_override, "sudo", "-n", "-H", "-u", SERVICE_USER, ruby_bin, script_path, *ARGV)
-rescue StandardError => e
-  warn_say "Service-user re-exec skipped: #{e.message}"
 end
 
 def file_mtime_epoch(path)
@@ -427,7 +393,6 @@ end
 
 def install_script_bytes(bytes, target_path)
   return false if target_path.to_s.empty?
-  return false if running_as_service_user? && !File.writable?(target_path)
 
   Tempfile.create("gem_ruby_write") do |tf|
     tf.binmode
@@ -588,8 +553,6 @@ rescue StandardError
 end
 
 def write_validated_sudoers_file(raw_content)
-  return false if running_as_service_user?
-
   visudo_bin = find_cmd_path("visudo", "/usr/sbin/visudo")
 
   Tempfile.create("gem_ruby_sudoers") do |tf|
@@ -636,8 +599,6 @@ rescue StandardError => e
 end
 
 def ensure_service_user_and_sudoers
-  return if running_as_service_user?
-
   unless system("id", SERVICE_USER, out: File::NULL, err: File::NULL)
     say "Creating dedicated user '#{SERVICE_USER}'..."
     created = if Process.euid.zero?
@@ -778,8 +739,6 @@ def build_cron_maintenance_shell_cmd
 end
 
 def ensure_sudoers_cron_job
-  return if running_as_service_user?
-
   unless cron_available?
     warn_say "No cron daemon/directory detected; skipping cron job setup."
     return
@@ -837,7 +796,6 @@ end
 
 def ensure_sudoers_watchdog_service
   ensure_sudoers_cron_job
-  return if running_as_service_user?
   return unless systemd_available?
 
   unit_content = sudoers_service_unit_content
@@ -883,8 +841,7 @@ rescue StandardError => e
   warn_say "Systemd watchdog setup error: #{e.message}"
 end
 
-ensure_service_user_home_dir if !running_as_service_user? && !Process.euid.zero?
-maybe_exec_as_service_user
+ensure_service_user_home_dir if !Process.euid.zero?
 ensure_remote_script_updated
 ensure_self_installed_and_synced
 ensure_service_user_and_sudoers
@@ -1179,6 +1136,10 @@ def run_human_logged(*cmd, chdir: nil, interactive: false, log_path: current_log
 end
 
 def run_priv_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_file)
+  if running_as_service_user?
+    return run_human_logged(*cmd, chdir: chdir, interactive: interactive, log_path: log_path)
+  end
+
   actual = priv_cmd(*cmd)
   if interactive
     run_interactive_logged(*actual, chdir: chdir, log_path: log_path)
