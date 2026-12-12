@@ -4,6 +4,7 @@
 require "base64"
 require "etc"
 require "fileutils"
+require "json"
 require "net/http"
 require "open3"
 require "optparse"
@@ -14,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.12.29"
+SCRIPT_REVISION = "2026.12.12.40"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -1104,38 +1105,22 @@ def verbose_cmd_args(cmd)
 
   head = File.basename(args[0])
   case head
-  when "apt-get"
+  when "apt-get", "dnf"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "dnf"
+  when "pacman", "yay", "paru", "brew", "snap", "dracut"
+    args.include?("--verbose") ? args : args + ["--verbose"]
+  when "flatpak", "logrotate", "fstrim"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "pacman"
-    args.include?("--verbose") ? args : args + ["--verbose"]
-  when "yay", "paru"
-    args.include?("--verbose") ? args : args + ["--verbose"]
-  when "brew"
-    args.include?("--verbose") || args.include?("-v") ? args : args + ["--verbose"]
-  when "flatpak"
-    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "snap"
-    args.include?("--verbose") ? args : args + ["--verbose"]
   when "git"
     if args[1] == "pull" || args[1] == "clone"
       args.include?("-v") || args.include?("--verbose") ? args : args + ["--verbose"]
     else
       args
     end
-  when "curl"
-    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "wget"
-    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "logrotate"
-    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "fstrim"
+  when "curl", "wget"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
   when "ldconfig"
     args.include?("-v") ? args : args + ["-v"]
-  when "dracut"
-    args.include?("-v") || args.include?("--verbose") ? args : args + ["--verbose"]
   else
     args
   end
@@ -1241,6 +1226,29 @@ def run_priv_logged(*cmd, chdir: nil, interactive: false, log_path: current_log_
   end
 end
 
+# retry a command a few times if it fails
+def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv)
+  1.upto(tries) do |n|
+    ok = case mode
+         when :human
+           run_human_logged(*cmd, chdir: chdir, interactive: interactive)
+         when :plain
+           interactive ? run_interactive_logged(*cmd, chdir: chdir) : run_quiet_logged(*cmd, chdir: chdir)
+         else
+           run_priv_logged(*cmd, chdir: chdir, interactive: interactive)
+         end
+    return true if ok
+
+    if n == tries
+      warn_say "  Failed after #{tries} tries: #{cmd.is_a?(Array) ? cmd.join(' ') : cmd}"
+      return false
+    end
+
+    say "  Retry #{n}/#{tries} in #{wait_sec}s..."
+    sleep wait_sec
+  end
+end
+
 # read /etc/os-release into a hash
 def read_os_release
   return {} unless File.readable?("/etc/os-release")
@@ -1297,6 +1305,90 @@ def deb_codename(os_rel)
   name
 end
 
+# shared curses single-choice selector
+def select_one_curses(options, title:, hint: "j/k or Up/Down: move | Enter: select | q: cancel")
+  return nil if options.nil? || options.empty?
+
+  cursor = 0
+  confirmed = false
+
+  Curses.init_screen
+  Curses.start_color if Curses.has_colors?
+  Curses.init_pair(1, Curses::COLOR_BLACK, Curses::COLOR_CYAN) if Curses.has_colors?
+  Curses.cbreak
+  Curses.noecho
+  Curses.curs_set(0)
+
+  win = Curses::Window.new(0, 0, 0, 0)
+  win.keypad(true)
+
+  loop do
+    win.clear
+    max_y = win.maxy
+    max_x = win.maxx
+    width = [max_x - 4, 24].max
+    list_start_y = 4
+
+    win.attron(Curses::A_BOLD)
+    win.setpos(1, 2)
+    win.addstr(title[0, width])
+    win.attroff(Curses::A_BOLD)
+
+    win.setpos(2, 2)
+    win.addstr(hint[0, width])
+
+    options.each_with_index do |opt, idx|
+      y = list_start_y + idx
+      break if y >= max_y - 2
+
+      label_txt = opt.is_a?(Hash) ? opt[:label].to_s : opt.to_s
+      mark = (idx == cursor) ? "[*]" : "[ ]"
+      line = "  #{mark} #{label_txt}".ljust(width)[0, width]
+      win.setpos(y, 2)
+      if idx == cursor && Curses.has_colors?
+        win.attron(Curses::color_pair(1) | Curses::A_BOLD)
+        win.addstr(line)
+        win.attroff(Curses::color_pair(1) | Curses::A_BOLD)
+      else
+        win.addstr(line)
+      end
+    end
+
+    win.refresh
+    ch = win.getch
+
+    case ch
+    when Curses::KEY_UP, "k", "K"
+      cursor = (cursor - 1) % options.length
+    when Curses::KEY_DOWN, "j", "J"
+      cursor = (cursor + 1) % options.length
+    when 10, 13, Curses::KEY_ENTER
+      confirmed = true
+      break
+    when "q", "Q", 27
+      confirmed = false
+      break
+    end
+  end
+
+  confirmed ? options[cursor] : nil
+ensure
+  Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def confirm_curses(title:, yes_label: "Yes", no_label: "No")
+  choice = if HAS_CURSES && File.readable?("/dev/tty")
+             select_one_curses(
+               [{ key: :yes, label: yes_label }, { key: :no, label: no_label }],
+               title: title
+             )
+           else
+             ans = ask_tty("#{title} [y/N]: ")&.strip&.downcase
+             %w[y yes].include?(ans) ? { key: :yes } : { key: :no }
+           end
+  choice && choice[:key] == :yes
+end
+
 # map helper commands to package names per distro
 PKG_MAP = {
   ["debian", "pgrep"] => "procps",
@@ -1307,6 +1399,22 @@ PKG_MAP = {
   ["debian", "lsb_release"] => "lsb-release",
   ["debian", "logrotate"] => "logrotate",
   ["debian", "fstrim"] => "util-linux",
+  ["debian", "smartctl"] => "smartmontools",
+  ["debian", "e4defrag"] => "e2fsprogs",
+  ["debian", "debugfs"] => "e2fsprogs",
+  ["debian", "ntfsfix"] => "ntfs-3g",
+  ["debian", "sqlite3"] => "sqlite3",
+  ["debian", "fls"] => "sleuthkit",
+  ["debian", "icat"] => "sleuthkit",
+  ["debian", "winetricks"] => "winetricks",
+  ["debian", "wine"] => "wine",
+  ["debian", "wineboot"] => "wine",
+  ["debian", "wl-copy"] => "wl-clipboard",
+  ["debian", "xclip"] => "xclip",
+  ["debian", "xsel"] => "xsel",
+  ["debian", "python3"] => "python3",
+  ["debian", "pip3"] => "python3-pip",
+  ["debian", "pip"] => "python3-pip",
   ["arch", "pgrep"] => "procps-ng",
   ["arch", "fuser"] => "psmisc",
   ["arch", "curl"] => "curl",
@@ -1316,6 +1424,23 @@ PKG_MAP = {
   ["arch", "paccache"] => "pacman-contrib",
   ["arch", "logrotate"] => "logrotate",
   ["arch", "fstrim"] => "util-linux",
+  ["arch", "smartctl"] => "smartmontools",
+  ["arch", "e4defrag"] => "e2fsprogs",
+  ["arch", "debugfs"] => "e2fsprogs",
+  ["arch", "ntfsfix"] => "ntfs-3g",
+  ["arch", "sqlite3"] => "sqlite",
+  ["arch", "fls"] => "sleuthkit",
+  ["arch", "icat"] => "sleuthkit",
+  ["arch", "winetricks"] => "winetricks",
+  ["arch", "wine"] => "wine",
+  ["arch", "wineboot"] => "wine",
+  ["arch", "wl-copy"] => "wl-clipboard",
+  ["arch", "xclip"] => "xclip",
+  ["arch", "xsel"] => "xsel",
+  ["arch", "python3"] => "python",
+  ["arch", "python"] => "python",
+  ["arch", "pip3"] => "python-pip",
+  ["arch", "pip"] => "python-pip",
   ["fedora", "pgrep"] => "procps-ng",
   ["fedora", "fuser"] => "psmisc",
   ["fedora", "curl"] => "curl",
@@ -1323,7 +1448,23 @@ PKG_MAP = {
   ["fedora", "gpg"] => "gnupg2",
   ["fedora", "lsb_release"] => "redhat-lsb-core",
   ["fedora", "logrotate"] => "logrotate",
-  ["fedora", "fstrim"] => "util-linux"
+  ["fedora", "fstrim"] => "util-linux",
+  ["fedora", "smartctl"] => "smartmontools",
+  ["fedora", "e4defrag"] => "e2fsprogs",
+  ["fedora", "debugfs"] => "e2fsprogs",
+  ["fedora", "ntfsfix"] => "ntfs-3g",
+  ["fedora", "sqlite3"] => "sqlite",
+  ["fedora", "fls"] => "sleuthkit",
+  ["fedora", "icat"] => "sleuthkit",
+  ["fedora", "winetricks"] => "winetricks",
+  ["fedora", "wine"] => "wine",
+  ["fedora", "wineboot"] => "wine",
+  ["fedora", "wl-copy"] => "wl-clipboard",
+  ["fedora", "xclip"] => "xclip",
+  ["fedora", "xsel"] => "xsel",
+  ["fedora", "python3"] => "python3",
+  ["fedora", "pip3"] => "python3-pip",
+  ["fedora", "pip"] => "python3-pip"
 }.freeze
 
 FLATPAK_PKGS = {
@@ -1332,15 +1473,54 @@ FLATPAK_PKGS = {
   "fedora" => ["flatpak"]
 }.freeze
 
+PYTHON_PKGS = {
+  "debian" => %w[python3 python3-pip],
+  "arch" => %w[python python-pip],
+  "fedora" => %w[python3 python3-pip]
+}.freeze
+
+FS_PKG_MAP = {
+  "debian" => {
+    "ext4" => %w[e2fsprogs],
+    "ntfs" => %w[ntfs-3g],
+    "ntfs3" => %w[ntfs-3g],
+    "vfat" => %w[dosfstools],
+    "exfat" => %w[exfatprogs],
+    "btrfs" => %w[btrfs-progs],
+    "xfs" => %w[xfsprogs]
+  },
+  "arch" => {
+    "ext4" => %w[e2fsprogs],
+    "ntfs" => %w[ntfs-3g],
+    "ntfs3" => %w[ntfs-3g],
+    "vfat" => %w[dosfstools],
+    "exfat" => %w[exfatprogs],
+    "btrfs" => %w[btrfs-progs],
+    "xfs" => %w[xfsprogs]
+  },
+  "fedora" => {
+    "ext4" => %w[e2fsprogs],
+    "ntfs" => %w[ntfs-3g],
+    "ntfs3" => %w[ntfs-3g],
+    "vfat" => %w[dosfstools],
+    "exfat" => %w[exfatprogs],
+    "btrfs" => %w[btrfs-progs],
+    "xfs" => %w[xfsprogs]
+  }
+}.freeze
+
 # install a small helper tool if it is missing
 def need_cmd(cmd, distro, pms)
   return true if which(cmd)
-  return false if INSTALLED_CMDS[cmd]
+  return false if INSTALLED_CMDS[[distro, cmd]]
 
-  INSTALLED_CMDS[cmd] = true
   pkg = PKG_MAP[[distro, cmd]]
-  return false unless pkg
+  unless pkg
+    warn_say "  No package mapping for '#{cmd}' on distro '#{distro}'."
+    return false
+  end
 
+  INSTALLED_CMDS[[distro, cmd]] = true
   say "  Installing missing '#{cmd}' via #{pkg}..."
   ok = case distro
        when "debian"
@@ -1354,6 +1534,40 @@ def need_cmd(cmd, distro, pms)
        end
 
   ok && which(cmd)
+end
+
+# install one or more distro packages
+def install_distro_packages(pkgs, distro, pms)
+  list = Array(pkgs).map(&:to_s).map(&:strip).reject(&:empty?).uniq
+  return true if list.empty?
+
+  case distro
+  when "debian"
+    pms[:apt] && run_retry(2, 5, "apt-get", "update") && run_priv_logged("apt-get", "install", "-y", *list)
+  when "arch"
+    pms[:pacman] && run_priv_logged("pacman", "-S", "--noconfirm", "--needed", *list)
+  when "fedora"
+    pms[:dnf] && run_priv_logged("dnf", "install", "-y", *list)
+  else
+    false
+  end
+end
+
+# ensure python and pip are installed for the detected distro
+def ensure_python_available(distro, pms)
+  py_cmd = %w[python3 python].find { |c| which(c) }
+  pip_cmd = %w[pip3 pip].find { |c| which(c) }
+  return [py_cmd, pip_cmd] if py_cmd && pip_cmd
+
+  pkgs = PYTHON_PKGS[distro]
+  unless pkgs
+    warn_say "  No Python package mapping configured for distro '#{distro}'."
+    return [py_cmd, pip_cmd]
+  end
+
+  say "  Installing Python/pip dependencies (#{pkgs.join(', ')}) for '#{distro}'..."
+  install_distro_packages(pkgs, distro, pms)
+  [%w[python3 python].find { |c| which(c) }, %w[pip3 pip].find { |c| which(c) }]
 end
 
 # install git using the distro package manager
@@ -1376,27 +1590,1255 @@ def install_git_for_distro(distro, pms)
   ok && which("git")
 end
 
-# retry a command a few times if it fails
-def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false, mode: :priv)
-  1.upto(tries) do |n|
-    ok = case mode
-         when :human
-           run_human_logged(*cmd, chdir: chdir, interactive: interactive)
-         when :plain
-           interactive ? run_interactive_logged(*cmd, chdir: chdir) : run_quiet_logged(*cmd, chdir: chdir)
-         else
-           run_priv_logged(*cmd, chdir: chdir, interactive: interactive)
-         end
-    return true if ok
+# block device discovery & SSD check
+def discover_block_devices
+  mounts_by_dev = {}
+  if File.readable?("/proc/mounts")
+    File.readlines("/proc/mounts", chomp: true).each do |line|
+      parts = line.split
+      next if parts.length < 3
 
-    if n == tries
-      warn_say "  Failed after #{tries} tries: #{cmd.is_a?(Array) ? cmd.join(' ') : cmd}"
-      return false
+      dev = parts[0]
+      mp = parts[1].gsub(/\\040/, " ")
+      fstype = parts[2]
+      next unless dev.start_with?("/dev/")
+
+      mounts_by_dev[dev] ||= []
+      mounts_by_dev[dev] << { mountpoint: mp, fstype: fstype }
+    end
+  end
+
+  entries = []
+  if which("lsblk")
+    out, st = Open3.capture2("lsblk", "-pnro", "NAME,TYPE,FSTYPE,MOUNTPOINT,SIZE,RM", err: File::NULL)
+    if st.success?
+      out.lines.each do |line|
+        cols = line.strip.split(/\s+/, 6)
+        next if cols.empty?
+
+        dev = cols[0].to_s
+        dev_type = cols[1].to_s
+        fstype = cols[2].to_s
+        mp = cols[3].to_s
+        size = cols[4].to_s
+        rm = cols[5].to_s
+
+        if fstype.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
+          fstype = mounts_by_dev[dev].first[:fstype].to_s
+        end
+        if mp.empty? && mounts_by_dev[dev] && !mounts_by_dev[dev].empty?
+          mp = mounts_by_dev[dev].first[:mountpoint].to_s
+        end
+
+        entries << {
+          device: dev,
+          type: dev_type,
+          fstype: fstype,
+          mountpoint: mp,
+          mounted: !mp.empty?,
+          size: size,
+          removable: rm == "1"
+        }
+      end
+    end
+  end
+
+  entries
+end
+
+def base_block_device_name(dev_path)
+  return nil if dev_path.to_s.empty?
+
+  real = File.realpath(dev_path) rescue dev_path
+  base = File.basename(real)
+  return nil if base.empty?
+
+  return base.sub(/p\d+\z/, "") if base.start_with?("nvme") && base.match?(/\Anvme\d+n\d+p\d+\z/)
+  return base if Dir.exist?("/sys/block/#{base}")
+
+  stripped = base.sub(/p?\d+\z/, "")
+  return stripped if !stripped.empty? && Dir.exist?("/sys/block/#{stripped}")
+
+  base
+end
+
+def ssd_or_non_rotational?(dev_path)
+  base = base_block_device_name(dev_path)
+  return true if base.nil? || base.start_with?("nvme")
+
+  rot_path = "/sys/block/#{base}/queue/rotational"
+  if File.readable?(rot_path)
+    val = File.read(rot_path).strip
+    return true if val == "0"
+    return false if val == "1"
+  end
+
+  true
+rescue StandardError
+  true
+end
+
+def detected_filesystem_types(devices = discover_block_devices)
+  devices.filter_map do |d|
+    ft = d[:fstype].to_s.strip.downcase
+    next if ft.empty? || %w[swap squashfs tmpfs devtmpfs proc sysfs cgroup2 overlay].include?(ft)
+
+    ft
+  end.uniq.sort
+end
+
+def maybe_install_detected_fs_packages(distro, pms)
+  devices = discover_block_devices
+  fs_types = detected_filesystem_types(devices)
+  say "  Autodetected filesystem types: #{fs_types.empty? ? 'none' : fs_types.join(', ')}"
+  return true if fs_types.empty?
+
+  per_distro_map = FS_PKG_MAP[distro] || {}
+  needed_pkgs = fs_types.flat_map { |ft| per_distro_map[ft] || [] }.uniq
+  needed_pkgs << "smartmontools" unless which("smartctl")
+  needed_pkgs = needed_pkgs.uniq
+  return true if needed_pkgs.empty?
+
+  ans = ask_tty("Install filesystem/disk packages for detected types (#{needed_pkgs.join(', ')})? [y/N]: ")&.strip&.downcase
+  return true unless %w[y yes].include?(ans)
+
+  install_distro_packages(needed_pkgs, distro, pms)
+end
+
+# curses drive/target picker with tty fallback
+def select_disk_targets_curses(candidates, title:, hint:)
+  return [] if candidates.empty?
+
+  selected = Array.new(candidates.length, false)
+  cursor = 0
+  scroll_offset = 0
+  confirmed = false
+
+  Curses.init_screen
+  Curses.start_color if Curses.has_colors?
+  Curses.init_pair(1, Curses::COLOR_BLACK, Curses::COLOR_CYAN) if Curses.has_colors?
+  Curses.init_pair(2, Curses::COLOR_GREEN, Curses::COLOR_BLACK) if Curses.has_colors?
+  Curses.cbreak
+  Curses.noecho
+  Curses.curs_set(0)
+
+  win = Curses::Window.new(0, 0, 0, 0)
+  win.keypad(true)
+
+  loop do
+    win.clear
+    max_y = win.maxy
+    max_x = win.maxx
+    width = [max_x - 4, 24].max
+    list_start_y = 4
+    visible_rows = [max_y - list_start_y - 3, 1].max
+
+    if cursor < scroll_offset
+      scroll_offset = cursor
+    elsif cursor >= scroll_offset + visible_rows
+      scroll_offset = cursor - visible_rows + 1
+    end
+    max_scroll = [candidates.length - visible_rows, 0].max
+    scroll_offset = scroll_offset.clamp(0, max_scroll)
+
+    win.attron(Curses::A_BOLD)
+    win.setpos(1, 2)
+    win.addstr(title[0, width])
+    win.attroff(Curses::A_BOLD)
+
+    win.setpos(2, 2)
+    win.addstr("#{hint} | j/k: move | Space: toggle | a: all | n: none | Enter: run | q: cancel"[0, width])
+
+    slice = candidates[scroll_offset, visible_rows] || []
+    slice.each_with_index do |item, idx_off|
+      idx = scroll_offset + idx_off
+      y = list_start_y + idx_off
+      mark = selected[idx] ? "[*]" : "[ ]"
+      state_txt = item[:mounted] ? "mounted:#{item[:mountpoint]}" : "unmounted"
+      fs_txt = item[:fstype].to_s.empty? ? item[:type].to_s : item[:fstype].to_s
+      sz_txt = item[:size].to_s.empty? ? "" : " (#{item[:size]})"
+      line = "  #{mark} #{item[:device]}#{sz_txt} [#{fs_txt}] #{state_txt}".ljust(width)[0, width]
+
+      win.setpos(y, 2)
+      if idx == cursor && Curses.has_colors?
+        win.attron(Curses::color_pair(1) | Curses::A_BOLD)
+        win.addstr(line)
+        win.attroff(Curses::color_pair(1) | Curses::A_BOLD)
+      else
+        win.attron(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+        win.addstr(line)
+        win.attroff(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+      end
     end
 
-    say "  Retry #{n}/#{tries} in #{wait_sec}s..."
-    sleep wait_sec
+    status_y = [list_start_y + slice.length + 1, max_y - 2].min
+    win.setpos(status_y, 2)
+    win.addstr("Selected: #{selected.count(true)}/#{candidates.length}")
+
+    win.refresh
+    ch = win.getch
+
+    case ch
+    when Curses::KEY_UP, "k", "K"
+      cursor = (cursor - 1) % candidates.length
+    when Curses::KEY_DOWN, "j", "J"
+      cursor = (cursor + 1) % candidates.length
+    when " "
+      selected[cursor] = !selected[cursor]
+    when "a", "A"
+      selected.fill(true)
+    when "n", "N"
+      selected.fill(false)
+    when 10, 13, Curses::KEY_ENTER
+      confirmed = true
+      break
+    when "q", "Q", 27
+      confirmed = false
+      break
+    end
   end
+
+  confirmed ? candidates.each_with_index.filter_map { |item, i| item if selected[i] } : []
+ensure
+  Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def select_disk_targets_fallback(candidates, title:)
+  return [] if candidates.empty? || !File.readable?("/dev/tty")
+
+  say "  #{title}:"
+  candidates.each_with_index do |item, idx|
+    state_txt = item[:mounted] ? "mounted on #{item[:mountpoint]}" : "unmounted"
+    fs_txt = item[:fstype].to_s.empty? ? item[:type].to_s : item[:fstype].to_s
+    sz_txt = item[:size].to_s.empty? ? "" : " (#{item[:size]})"
+    say "    #{idx + 1}. #{item[:device]}#{sz_txt} [#{fs_txt}] - #{state_txt}"
+  end
+
+  raw = ask_tty("Select target numbers (e.g. 1,2), 'all', or 'q' to cancel: ")&.strip&.downcase
+  return [] if raw.nil? || %w[q quit c cancel].include?(raw)
+  return candidates if %w[a all].include?(raw)
+
+  nums = raw.split(",").map(&:strip).reject(&:empty?)
+  return [] if nums.empty? || !nums.all? { |n| n.match?(/\A\d+\z/) && n.to_i.between?(1, candidates.length) }
+
+  nums.map { |n| candidates[n.to_i - 1] }.uniq
+end
+
+def select_disk_targets(candidates, title:, hint:)
+  if candidates.empty?
+    say "  No matching drives/volumes found for: #{title}."
+    return []
+  end
+
+  if HAS_CURSES && File.readable?("/dev/tty")
+    select_disk_targets_curses(candidates, title: title, hint: hint)
+  else
+    select_disk_targets_fallback(candidates, title: title)
+  end
+end
+
+# disk actions
+def do_smart_readouts(distro, pms)
+  maybe_install_detected_fs_packages(distro, pms)
+  return false unless need_cmd("smartctl", distro, pms)
+
+  drives = discover_block_devices.select { |d| d[:type] == "disk" }
+  chosen = select_disk_targets(drives, title: "SMART Readouts - Select Drives", hint: "Physical disks")
+  return true if chosen.empty?
+
+  all_ok = true
+  chosen.each do |drv|
+    say "  === SMART readout for #{drv[:device]} ==="
+    all_ok = false unless run_priv_logged("smartctl", "-H", "-A", drv[:device]) || run_priv_logged("smartctl", "-a", drv[:device])
+  end
+  all_ok
+end
+
+def do_ext4_defrag(distro, pms)
+  maybe_install_detected_fs_packages(distro, pms)
+  return false unless need_cmd("e4defrag", distro, pms)
+
+  targets = discover_block_devices.select { |d| d[:mounted] && d[:fstype].to_s.downcase == "ext4" && !d[:mountpoint].to_s.empty? }
+  chosen = select_disk_targets(targets, title: "ext4 Defragmentation - Mounted ext4 Volumes Only", hint: "Mounted ext4")
+  return true if chosen.empty?
+
+  all_ok = true
+  chosen.each do |vol|
+    if ssd_or_non_rotational?(vol[:device])
+      warn_say "  SSD / non-rotational drive detected for #{vol[:device]} (#{vol[:mountpoint]}); defragmenting SSDs adds write wear."
+      override = ask_tty("Type DEFRAG SSD to override protection on #{vol[:mountpoint]}: ")&.strip
+      unless override == "DEFRAG SSD"
+        say "  Skipped SSD volume #{vol[:mountpoint]}."
+        next
+      end
+    end
+
+    say "  Defragmenting mounted ext4 #{vol[:device]} (#{vol[:mountpoint]})..."
+    all_ok = false unless run_priv_logged("e4defrag", vol[:mountpoint])
+  end
+  all_ok
+end
+
+ERASURE_MODES = [
+  { key: :zero,   label: "Zero fill (1 pass: 0x00)",               passes: [:zero] },
+  { key: :random, label: "Random fill (1 pass: /dev/urandom)",     passes: [:random] },
+  { key: :dod3,   label: "3-pass overwrite (0x00, 0xFF, random)",  passes: [:zero, :ones, :random] },
+  { key: :dod7,   label: "7-pass overwrite (zeros, ones, random)", passes: [:zero, :ones, :random, :zero, :ones, :random, :random] }
+].freeze
+
+def select_erasure_method_curses(modes = ERASURE_MODES, ssd_warning: false)
+  cursor = 0
+  confirmed = false
+
+  Curses.init_screen
+  Curses.start_color if Curses.has_colors?
+  Curses.init_pair(1, Curses::COLOR_BLACK, Curses::COLOR_CYAN) if Curses.has_colors?
+  Curses.init_pair(3, Curses::COLOR_YELLOW, Curses::COLOR_BLACK) if Curses.has_colors?
+  Curses.cbreak
+  Curses.noecho
+  Curses.curs_set(0)
+
+  win = Curses::Window.new(0, 0, 0, 0)
+  win.keypad(true)
+
+  warn_msg = "WARNING: Non-rotational/SSD volume selected - overwriting free space adds SSD write wear."
+  list_start_y = ssd_warning ? 5 : 4
+
+  loop do
+    win.clear
+    max_y = win.maxy
+    max_x = win.maxx
+    width = [max_x - 4, 24].max
+
+    win.attron(Curses::A_BOLD)
+    win.setpos(1, 2)
+    win.addstr("Select Free Space Erasure Method"[0, width])
+    win.attroff(Curses::A_BOLD)
+
+    win.setpos(2, 2)
+    win.addstr("j/k or Up/Down: move | Enter: confirm | q: cancel"[0, width])
+
+    if ssd_warning
+      win.setpos(3, 2)
+      win.attron(Curses::A_BOLD)
+      win.attron(Curses::color_pair(3)) if Curses.has_colors?
+      win.addstr(warn_msg[0, width])
+      win.attroff(Curses::color_pair(3)) if Curses.has_colors?
+      win.attroff(Curses::A_BOLD)
+    end
+
+    modes.each_with_index do |m, idx|
+      y = list_start_y + idx
+      break if y >= max_y - 2
+      mark = (idx == cursor) ? "[*]" : "[ ]"
+      line = "  #{mark} #{m[:label]}".ljust(width)[0, width]
+      win.setpos(y, 2)
+      if idx == cursor && Curses.has_colors?
+        win.attron(Curses::color_pair(1) | Curses::A_BOLD)
+        win.addstr(line)
+        win.attroff(Curses::color_pair(1) | Curses::A_BOLD)
+      else
+        win.addstr(line)
+      end
+    end
+
+    win.refresh
+    ch = win.getch
+
+    case ch
+    when Curses::KEY_UP, "k", "K"
+      cursor = (cursor - 1) % modes.length
+    when Curses::KEY_DOWN, "j", "J"
+      cursor = (cursor + 1) % modes.length
+    when 10, 13, Curses::KEY_ENTER
+      confirmed = true
+      break
+    when "q", "Q", 27
+      confirmed = false
+      break
+    end
+  end
+
+  confirmed ? modes[cursor] : nil
+ensure
+  Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def write_pass_to_file(pass_type, target_file)
+  case pass_type
+  when :zero
+    run_priv_logged("dd", "if=/dev/zero", "of=#{target_file}", "bs=4M", "status=none")
+  when :random
+    run_priv_logged("dd", "if=/dev/urandom", "of=#{target_file}", "bs=4M", "status=none")
+  when :ones
+    cmd = "tr '\\000' '\\377' < /dev/zero | dd of=#{target_file.shellescape} bs=4M status=none"
+    run_priv_logged("/bin/sh", "-c", cmd)
+  else
+    false
+  end
+end
+
+def do_free_space_erasure(_distro = "other", _pms = {})
+  targets = discover_block_devices.select { |d| d[:mounted] && !d[:mountpoint].to_s.empty? && d[:fstype].to_s.downcase != "swap" }
+  chosen_vols = select_disk_targets(targets, title: "Free Space Erasure - Mounted Volumes Only", hint: "Mounted volumes")
+  return true if chosen_vols.empty?
+
+  has_ssd = chosen_vols.any? { |vol| ssd_or_non_rotational?(vol[:device]) }
+  mode = if HAS_CURSES && File.readable?("/dev/tty")
+           select_erasure_method_curses(ERASURE_MODES, ssd_warning: has_ssd)
+         else
+           select_one_curses(ERASURE_MODES, title: "Select Free Space Erasure Method")
+         end
+  if mode.nil?
+    say "  Cancelled free space erasure."
+    return true
+  end
+
+  confirm = ask_tty("Erase free space on #{chosen_vols.map { |c| c[:mountpoint] }.join(', ')} using '#{mode[:label]}'? [y/N]: ")&.strip&.downcase
+  unless %w[y yes].include?(confirm)
+    say "  Cancelled free space erasure."
+    return true
+  end
+
+  all_ok = true
+  chosen_vols.each do |vol|
+    mp = vol[:mountpoint]
+    work_file = File.join(mp, ".gem_ruby_erasure_#{Process.pid}.bin")
+    say "  Erasing free space on #{vol[:device]} (#{mp}) via #{mode[:label]}..."
+
+    pass_ok = true
+    begin
+      mode[:passes].each_with_index do |ptype, pass_idx|
+        say "    Pass #{pass_idx + 1}/#{mode[:passes].length} (#{ptype})..."
+        pass_ok = false unless write_pass_to_file(ptype, work_file)
+        pass_ok = false unless run_priv_logged("rm", "-f", work_file)
+      end
+    ensure
+      run_priv_logged("rm", "-f", work_file)
+      run_quiet_logged("sync")
+    end
+
+    all_ok = false unless pass_ok
+  end
+  all_ok
+end
+
+def do_ntfsfix_unmounted(distro, pms)
+  maybe_install_detected_fs_packages(distro, pms)
+  return false unless need_cmd("ntfsfix", distro, pms)
+
+  targets = discover_block_devices.select do |d|
+    !d[:mounted] && %w[ntfs ntfs3].include?(d[:fstype].to_s.downcase)
+  end
+  chosen = select_disk_targets(targets, title: "ntfsfix -bd - Unmounted NTFS Drives Only", hint: "Unmounted NTFS")
+  return true if chosen.empty?
+
+  all_ok = true
+  chosen.each do |part|
+    say "  Running ntfsfix -bd on unmounted #{part[:device]}..."
+    all_ok = false unless run_priv_logged("ntfsfix", "-bd", part[:device])
+  end
+  all_ok
+end
+
+# deleted file scan with auto-saved list, delete, and restore
+def do_deleted_file_scan(distro = "other", pms = {})
+  unless which("fls") || which("debugfs")
+    need_cmd("fls", distro, pms) || need_cmd("debugfs", distro, pms)
+  end
+
+  candidates = discover_block_devices.select { |d| !d[:device].to_s.empty? }
+  chosen = select_disk_targets(candidates, title: "Deleted File Free-Space Scan", hint: "Select block devices/volumes")
+  return true if chosen.empty?
+
+  action_choice = select_one_curses(
+    [
+      { key: :save_only, label: "Scan & auto-save found deleted files list only" },
+      { key: :delete,    label: "Scan, auto-save list, and delete/wipe found entries" },
+      { key: :restore,   label: "Scan, auto-save list, and restore/recover found files" }
+    ],
+    title: "Action for Found Deleted Files"
+  ) || { key: :save_only }
+
+  if action_choice[:key] == :restore && !which("icat")
+    need_cmd("icat", distro, pms)
+  end
+
+  ensure_dir_for_service_user(LOGS_DIR)
+  ensure_dir_for_service_user(BACKUP_DIR)
+  list_file = File.join(LOGS_DIR, "deleted_files_#{RUN_STAMP}.txt")
+  restore_root = File.join(BACKUP_DIR, "recovered_files_#{RUN_STAMP}")
+
+  all_ok = true
+  chosen.each do |tgt|
+    dev = tgt[:device]
+    say "  Scanning #{dev} for deleted files..."
+    findings = []
+
+    if which("fls")
+      out, st = Open3.capture2(*priv_cmd("fls", "-r", "-d", dev), err: File::NULL)
+      if st.success?
+        out.lines.each do |line|
+          findings << { target: dev, raw: line.strip, inode: line[/\*\s+[^:]+:\s*([0-9]+):/, 1] }
+        end
+      end
+    elsif which("debugfs") && tgt[:fstype].to_s.downcase == "ext4"
+      out, st = Open3.capture2(*priv_cmd("debugfs", "-R", "lsdel", dev), err: File::NULL)
+      if st.success?
+        out.lines.drop(1).each do |line|
+          next if line.strip.empty?
+
+          cols = line.strip.split(/\s+/)
+          findings << { target: dev, raw: line.strip, inode: cols.first }
+        end
+      end
+    end
+
+    File.open(list_file, "a") do |f|
+      f.puts "=== Target: #{dev} (fstype=#{tgt[:fstype]}, mount=#{tgt[:mountpoint]}) ==="
+      if findings.empty?
+        f.puts "(No deleted entries returned or scanner tool unavailable for this filesystem)"
+      else
+        findings.each { |item| f.puts item[:raw] }
+      end
+      f.puts ""
+    end
+
+    say "  Auto-saved deleted files list for #{dev} -> #{list_file} (#{findings.length} entry/entries)."
+
+    case action_choice[:key]
+    when :restore
+      if which("icat") && !findings.empty?
+        target_rec_dir = File.join(restore_root, File.basename(dev))
+        FileUtils.mkdir_p(target_rec_dir)
+        findings.each_with_index do |item, i|
+          next if item[:inode].to_s.empty?
+
+          out_path = File.join(target_rec_dir, "inode_#{item[:inode]}_#{i}.bin")
+          cmd = "#{priv_cmd('icat', dev, item[:inode]).map(&:shellescape).join(' ')} > #{out_path.shellescape} 2>/dev/null || true"
+          run_priv_logged("/bin/sh", "-c", cmd)
+        end
+        say "  Restored candidate files to #{target_rec_dir}."
+      else
+        say "  No recoverable inodes or icat unavailable; list saved at #{list_file}."
+      end
+    when :delete
+      if confirm_curses(
+        title: "Delete/wipe found deleted-file entries/free space on #{dev}?",
+        yes_label: "Confirm delete/wipe",
+        no_label: "Skip"
+      )
+        if !tgt[:mountpoint].to_s.empty? && tgt[:fstype].to_s.downcase != "swap"
+          zero_tmp = File.join(tgt[:mountpoint], ".gem_ruby_del_wipe_#{Process.pid}.bin")
+          begin
+            run_priv_logged("dd", "if=/dev/zero", "of=#{zero_tmp}", "bs=4M", "status=none")
+          ensure
+            run_priv_logged("rm", "-f", zero_tmp)
+            run_quiet_logged("sync")
+          end
+        end
+        say "  Completed deletion/wipe pass for #{dev}."
+      end
+    end
+  end
+
+  all_ok
+end
+
+# pip updater (user / system / both) with auto-install of python/pip
+def prompt_pip_scope
+  choice = select_one_curses(
+    [
+      { key: :user,   label: "User-wide (--user)" },
+      { key: :system, label: "System-wide" },
+      { key: :both,   label: "Both (user + system)" }
+    ],
+    title: "Select pip Update Scope"
+  )
+  choice ? choice[:key] : nil
+end
+
+def outdated_pip_packages(pip_cmd, scope)
+  args = [pip_cmd, "list", "--outdated", "--format=json"]
+  args << "--user" if scope == :user
+
+  out, st = if scope == :user
+              Open3.capture2(*args, err: File::NULL)
+            else
+              Open3.capture2(*priv_cmd(*args), err: File::NULL)
+            end
+  return [] unless st.success? && !out.to_s.strip.empty?
+
+  JSON.parse(out).filter_map { |row| row["name"].to_s.strip }.reject(&:empty?).uniq
+rescue StandardError
+  []
+end
+
+def update_pip_for_scope(pip_cmd, scope)
+  say "  Checking outdated pip packages (#{scope})..."
+  pkgs = outdated_pip_packages(pip_cmd, scope)
+  if pkgs.empty?
+    say "  No outdated #{scope} pip packages found."
+    return true
+  end
+
+  say "  Upgrading #{pkgs.length} #{scope} pip package(s): #{pkgs.join(', ')}..."
+  if scope == :user
+    run_retry(2, 5, pip_cmd, "install", "--user", "-U", *pkgs, mode: :human)
+  else
+    run_retry(2, 5, pip_cmd, "install", "-U", *pkgs, mode: :priv) ||
+      run_retry(2, 5, pip_cmd, "install", "--break-system-packages", "-U", *pkgs, mode: :priv)
+  end
+end
+
+def do_pip_updates(distro, pms)
+  _, pip_cmd = ensure_python_available(distro, pms)
+  pip_cmd ||= %w[pip3 pip].find { |c| which(c) }
+  unless pip_cmd
+    warn_say "  pip unavailable; skipping pip updates."
+    return false
+  end
+
+  scope = prompt_pip_scope
+  return true if scope.nil?
+
+  case scope
+  when :user
+    update_pip_for_scope(pip_cmd, :user)
+  when :system
+    update_pip_for_scope(pip_cmd, :system)
+  when :both
+    u_ok = update_pip_for_scope(pip_cmd, :user)
+    s_ok = update_pip_for_scope(pip_cmd, :system)
+    u_ok && s_ok
+  else
+    false
+  end
+end
+
+# browser profile discovery & curses picker (firefox, chrome, chromium, brave, edge)
+BROWSER_SPECS = [
+  { name: "Firefox", cache_root: ->(h) { File.join(h, ".cache", "mozilla", "firefox") }, profile_root: ->(h) { File.join(h, ".mozilla", "firefox") } },
+  { name: "Google Chrome", cache_root: ->(h) { File.join(h, ".cache", "google-chrome") }, profile_root: ->(h) { File.join(h, ".config", "google-chrome") } },
+  { name: "Chromium", cache_root: ->(h) { File.join(h, ".cache", "chromium") }, profile_root: ->(h) { File.join(h, ".config", "chromium") } },
+  { name: "Brave", cache_root: ->(h) { File.join(h, ".cache", "BraveSoftware", "Brave-Browser") }, profile_root: ->(h) { File.join(h, ".config", "BraveSoftware", "Brave-Browser") } },
+  { name: "Microsoft Edge", cache_root: ->(h) { File.join(h, ".cache", "microsoft-edge") }, profile_root: ->(h) { File.join(h, ".config", "microsoft-edge") } }
+].freeze
+
+EXCLUDED_BROWSER_DIRS = [
+  "Crash Reports",
+  "ShaderCache",
+  "GrShaderCache",
+  "System Profile",
+  "Guest Profile",
+  "Safe Browsing",
+  "WidevineCdm"
+].freeze
+
+def discover_browser_profiles(home)
+  profiles = []
+  BROWSER_SPECS.each do |spec|
+    p_root = spec[:profile_root].call(home)
+    c_root = spec[:cache_root].call(home)
+    next unless Dir.exist?(p_root)
+
+    candidates = Dir.children(p_root)
+                    .map { |entry| [entry, File.join(p_root, entry)] }
+                    .select do |entry, full_path|
+                      next false unless File.directory?(full_path)
+                      next false if EXCLUDED_BROWSER_DIRS.include?(entry) || entry.start_with?("MEI_")
+
+                      if spec[:name] == "Firefox"
+                        entry.include?(".") || File.exist?(File.join(full_path, "places.sqlite"))
+                      else
+                        entry == "Default" || entry.start_with?("Profile ") || File.exist?(File.join(full_path, "History")) || File.exist?(File.join(full_path, "Preferences"))
+                      end
+                    end
+
+    candidates.sort_by { |entry, _| entry }.each do |entry, full_path|
+      cache_dir = if Dir.exist?(c_root) && Dir.exist?(File.join(c_root, entry))
+                    File.join(c_root, entry)
+                  elsif Dir.exist?(c_root)
+                    c_root
+                  end
+
+      profiles << {
+        browser: spec[:name],
+        profile_name: entry,
+        profile_dir: full_path,
+        cache_dir: cache_dir
+      }
+    end
+  end
+  profiles
+end
+
+def select_browser_profiles_curses(profiles)
+  return [] if profiles.empty?
+
+  selected = Array.new(profiles.length, true)
+  cursor = 0
+  scroll_offset = 0
+  confirmed = false
+
+  Curses.init_screen
+  Curses.start_color if Curses.has_colors?
+  Curses.init_pair(1, Curses::COLOR_BLACK, Curses::COLOR_CYAN) if Curses.has_colors?
+  Curses.init_pair(2, Curses::COLOR_GREEN, Curses::COLOR_BLACK) if Curses.has_colors?
+  Curses.cbreak
+  Curses.noecho
+  Curses.curs_set(0)
+
+  win = Curses::Window.new(0, 0, 0, 0)
+  win.keypad(true)
+
+  loop do
+    win.clear
+    max_y = win.maxy
+    max_x = win.maxx
+    width = [max_x - 4, 24].max
+    list_start_y = 4
+    visible_rows = [max_y - list_start_y - 3, 1].max
+
+    if cursor < scroll_offset
+      scroll_offset = cursor
+    elsif cursor >= scroll_offset + visible_rows
+      scroll_offset = cursor - visible_rows + 1
+    end
+    max_scroll = [profiles.length - visible_rows, 0].max
+    scroll_offset = scroll_offset.clamp(0, max_scroll)
+
+    win.attron(Curses::A_BOLD)
+    win.setpos(1, 2)
+    win.addstr("Select Browser Profiles (Close browsers first)"[0, width])
+    win.attroff(Curses::A_BOLD)
+
+    win.setpos(2, 2)
+    win.addstr("j/k: move | Space: toggle | a: all | n: none | Enter: confirm | q: cancel"[0, width])
+
+    slice = profiles[scroll_offset, visible_rows] || []
+    slice.each_with_index do |prof, idx_off|
+      idx = scroll_offset + idx_off
+      y = list_start_y + idx_off
+      mark = selected[idx] ? "[*]" : "[ ]"
+      label = "  #{mark} [#{prof[:browser]}] #{prof[:profile_name]}".ljust(width)[0, width]
+      win.setpos(y, 2)
+      if idx == cursor && Curses.has_colors?
+        win.attron(Curses::color_pair(1) | Curses::A_BOLD)
+        win.addstr(label)
+        win.attroff(Curses::color_pair(1) | Curses::A_BOLD)
+      else
+        win.attron(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+        win.addstr(label)
+        win.attroff(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+      end
+    end
+
+    status_y = [list_start_y + slice.length + 1, max_y - 2].min
+    win.setpos(status_y, 2)
+    win.addstr("Selected profiles: #{selected.count(true)}/#{profiles.length}")
+
+    win.refresh
+    ch = win.getch
+
+    case ch
+    when Curses::KEY_UP, "k", "K"
+      cursor = (cursor - 1) % profiles.length
+    when Curses::KEY_DOWN, "j", "J"
+      cursor = (cursor + 1) % profiles.length
+    when " "
+      selected[cursor] = !selected[cursor]
+    when "a", "A"
+      selected.fill(true)
+    when "n", "N"
+      selected.fill(false)
+    when 10, 13, Curses::KEY_ENTER
+      confirmed = true
+      break
+    when "q", "Q", 27
+      confirmed = false
+      break
+    end
+  end
+
+  confirmed ? profiles.each_with_index.filter_map { |p, i| p if selected[i] } : nil
+ensure
+  Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+# startup audit curses menu
+def discover_startup_entries(home)
+  dirs = [File.join(home, ".config", "autostart"), "/etc/xdg/autostart"].select { |d| Dir.exist?(d) }
+  entries = []
+  dirs.each do |dir|
+    Dir.glob(File.join(dir, "*.desktop")).sort.each do |path|
+      next unless File.file?(path)
+
+      name = File.basename(path, ".desktop")
+      exec_cmd = ""
+      hidden = false
+      File.readlines(path, chomp: true).each do |line|
+        if line.start_with?("Name=") && name == File.basename(path, ".desktop")
+          name = line.split("=", 2)[1].to_s.strip
+        elsif line.start_with?("Exec=")
+          exec_cmd = line.split("=", 2)[1].to_s.strip
+        elsif line.strip.casecmp?("Hidden=true")
+          hidden = true
+        end
+      end
+      entries << { path: path, name: name, exec: exec_cmd, currently_hidden: hidden, scope: path.start_with?(home) ? "user" : "system" }
+    end
+  end
+  entries
+end
+
+def select_startup_to_disable_curses(entries)
+  return [] if entries.empty?
+
+  selected = Array.new(entries.length, false)
+  cursor = 0
+  scroll_offset = 0
+  confirmed = false
+
+  Curses.init_screen
+  Curses.start_color if Curses.has_colors?
+  Curses.init_pair(1, Curses::COLOR_BLACK, Curses::COLOR_CYAN) if Curses.has_colors?
+  Curses.init_pair(2, Curses::COLOR_RED, Curses::COLOR_BLACK) if Curses.has_colors?
+  Curses.cbreak
+  Curses.noecho
+  Curses.curs_set(0)
+
+  win = Curses::Window.new(0, 0, 0, 0)
+  win.keypad(true)
+
+  loop do
+    win.clear
+    max_y = win.maxy
+    max_x = win.maxx
+    width = [max_x - 4, 24].max
+    list_start_y = 4
+    visible_rows = [max_y - list_start_y - 3, 1].max
+
+    if cursor < scroll_offset
+      scroll_offset = cursor
+    elsif cursor >= scroll_offset + visible_rows
+      scroll_offset = cursor - visible_rows + 1
+    end
+    max_scroll = [entries.length - visible_rows, 0].max
+    scroll_offset = scroll_offset.clamp(0, max_scroll)
+
+    win.attron(Curses::A_BOLD)
+    win.setpos(1, 2)
+    win.addstr("Startup Audit - Select items to DISABLE (Hidden=true)"[0, width])
+    win.attroff(Curses::A_BOLD)
+
+    win.setpos(2, 2)
+    win.addstr("j/k: move | Space: mark disable | n: clear | Enter: apply | q: cancel"[0, width])
+
+    slice = entries[scroll_offset, visible_rows] || []
+    slice.each_with_index do |ent, idx_off|
+      idx = scroll_offset + idx_off
+      y = list_start_y + idx_off
+      mark = selected[idx] ? "[X]" : "[ ]"
+      st_tag = ent[:currently_hidden] ? "(already disabled)" : "(#{ent[:scope]})"
+      line = "  #{mark} #{ent[:name]} #{st_tag} - #{ent[:exec]}".ljust(width)[0, width]
+      win.setpos(y, 2)
+      if idx == cursor && Curses.has_colors?
+        win.attron(Curses::color_pair(1) | Curses::A_BOLD)
+        win.addstr(line)
+        win.attroff(Curses::color_pair(1) | Curses::A_BOLD)
+      else
+        win.attron(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+        win.addstr(line)
+        win.attroff(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+      end
+    end
+
+    status_y = [list_start_y + slice.length + 1, max_y - 2].min
+    win.setpos(status_y, 2)
+    win.addstr("Marked to disable: #{selected.count(true)}/#{entries.length}")
+
+    win.refresh
+    ch = win.getch
+
+    case ch
+    when Curses::KEY_UP, "k", "K"
+      cursor = (cursor - 1) % entries.length
+    when Curses::KEY_DOWN, "j", "J"
+      cursor = (cursor + 1) % entries.length
+    when " "
+      selected[cursor] = !selected[cursor]
+    when "n", "N"
+      selected.fill(false)
+    when 10, 13, Curses::KEY_ENTER
+      confirmed = true
+      break
+    when "q", "Q", 27
+      confirmed = false
+      break
+    end
+  end
+
+  confirmed ? entries.each_with_index.filter_map { |e, i| e if selected[i] } : nil
+ensure
+  Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def disable_startup_entry(entry, home)
+  user_autostart = File.join(home, ".config", "autostart")
+  target_path = entry[:path].start_with?(user_autostart) ? entry[:path] : File.join(user_autostart, File.basename(entry[:path]))
+  FileUtils.mkdir_p(user_autostart)
+  backup_config_file(target_path) if File.exist?(target_path)
+
+  lines = if File.exist?(target_path)
+            File.readlines(target_path, chomp: true)
+          elsif File.readable?(entry[:path])
+            File.readlines(entry[:path], chomp: true)
+          else
+            ["[Desktop Entry]", "Type=Application", "Name=#{entry[:name]}"]
+          end
+
+  replaced = false
+  updated = lines.map do |l|
+    if l.strip.start_with?("Hidden=")
+      replaced = true
+      "Hidden=true"
+    else
+      l
+    end
+  end
+  updated << "Hidden=true" unless replaced
+  File.write(target_path, "#{updated.join("\n")}\n")
+  true
+rescue StandardError
+  false
+end
+
+def find_broken_desktop_shortcuts(home)
+  dirs = [File.join(home, "Desktop"), File.join(home, ".local", "share", "applications")].select { |d| Dir.exist?(d) }
+  broken = []
+  dirs.each do |dir|
+    Dir.glob(File.join(dir, "**", "*.desktop")).each do |path|
+      next unless File.file?(path)
+
+      exec_val = nil
+      icon_val = nil
+      File.readlines(path, chomp: true).each do |line|
+        exec_val = line.split("=", 2)[1].to_s.strip if line.start_with?("Exec=") && exec_val.nil?
+        icon_val = line.split("=", 2)[1].to_s.strip if line.start_with?("Icon=") && icon_val.nil?
+      end
+      exec_bin = exec_val.to_s.shellsplit.reject { |tok| tok.start_with?("%") || tok.include?("=") }.first rescue nil
+      bad_exec = !exec_bin.nil? && !exec_bin.empty? && !which(exec_bin) && !(exec_bin.start_with?("/") && File.executable?(exec_bin))
+      bad_icon = !icon_val.nil? && icon_val.start_with?("/") && !File.exist?(icon_val)
+      broken << path if bad_exec || bad_icon
+    end
+  end
+  broken.uniq
+end
+
+def find_broken_symlinks(home)
+  roots = [File.join(home, "Desktop"), File.join(home, ".local", "bin"), File.join(home, ".config"), File.join(home, ".local", "share")].select { |d| Dir.exist?(d) }
+  broken = []
+  roots.each do |root|
+    Dir.glob(File.join(root, "**", "*")).each do |p|
+      next unless File.symlink?(p)
+      next if File.exist?(p)
+
+      broken << p
+    end
+  end
+  broken.uniq
+end
+
+def protected_empty_dir?(dir_path, home)
+  protected_roots = [
+    File.join(home, ".cache", "mozilla"),
+    File.join(home, ".cache", "google-chrome"),
+    File.join(home, ".cache", "chromium"),
+    File.join(home, ".cache", "BraveSoftware"),
+    File.join(home, ".cache", "microsoft-edge"),
+    File.join(home, ".cache", "thumbnails")
+  ]
+  protected_roots.any? { |pr| dir_path == pr || dir_path.start_with?("#{pr}/") }
+end
+
+def remove_empty_directories(home)
+  roots = [File.join(home, ".cache"), File.join(home, ".local", "state")].select { |d| Dir.exist?(d) }
+  removed = 0
+  roots.each do |root|
+    all_dirs = Dir.glob(File.join(root, "**", "*")).select { |p| Dir.exist?(p) && !File.symlink?(p) }
+    all_dirs.sort_by { |p| -p.length }.each do |d|
+      next if protected_empty_dir?(d, home)
+
+      if Dir.empty?(d)
+        FileUtils.rmdir(d)
+        removed += 1
+      end
+    end
+  end
+  removed
+end
+
+def clear_clipboard(distro, pms)
+  cleared = false
+  if wayland_session? && need_cmd("wl-copy", distro, pms)
+    cleared = run_human_logged("wl-copy", "--clear")
+  end
+  unless cleared
+    if need_cmd("xclip", distro, pms)
+      cleared = run_human_logged("/bin/sh", "-c", "printf '' | xclip -selection clipboard")
+    elsif need_cmd("xsel", distro, pms)
+      cleared = run_human_logged("xsel", "-bc")
+    end
+  end
+  cleared
+end
+
+BLEACHBIT_ITEMS = [
+  { id: :browser_cache, label: "Browser cache (selected profiles: Firefox/Chrome/Chromium/Brave/Edge)", default_selected: true },
+  { id: :browser_sqlite_vacuum, label: "Browser SQLite VACUUM (selected profiles)", default_selected: true },
+  { id: :user_trash, label: "User Trash (~/.local/share/Trash)", default_selected: true },
+  { id: :clipboard_clear, label: "Clipboard cleaner (Wayland & X11)", default_selected: false },
+  { id: :flatpak_app_cache, label: "Flatpak app cache (~/.var/app/*/cache)", default_selected: false },
+  { id: :startup_apps_audit, label: "Startup apps/autostart audit (curses disable menu)", default_selected: false },
+  { id: :broken_desktop_shortcuts, label: "Broken .desktop shortcuts scanner & cleanup", default_selected: false },
+  { id: :broken_symlinks, label: "Broken symlinks scanner & cleanup", default_selected: false },
+  { id: :recent_docs, label: "Recent documents list (~/.local/share/recently-used.xbel)", default_selected: false },
+  { id: :non_browser_cache, label: "General ~/.cache (excluding browsers & thumbnails)", default_selected: false },
+  { id: :user_logs_and_temp, label: "User logs, crash dumps & temp files", default_selected: false },
+  { id: :empty_dirs, label: "Cleanup empty directories in user cache/state", default_selected: false }
+].freeze
+
+def select_bleachbit_curses(items = BLEACHBIT_ITEMS)
+  selected = items.map { |it| it[:default_selected] == true }
+  cursor = 0
+  scroll_offset = 0
+  confirmed = false
+
+  Curses.init_screen
+  Curses.start_color if Curses.has_colors?
+  Curses.init_pair(1, Curses::COLOR_BLACK, Curses::COLOR_CYAN) if Curses.has_colors?
+  Curses.init_pair(2, Curses::COLOR_GREEN, Curses::COLOR_BLACK) if Curses.has_colors?
+  Curses.cbreak
+  Curses.noecho
+  Curses.curs_set(0)
+
+  win = Curses::Window.new(0, 0, 0, 0)
+  win.keypad(true)
+
+  loop do
+    win.clear
+    max_y = win.maxy
+    max_x = win.maxx
+    width = [max_x - 4, 24].max
+    list_start_y = 4
+    visible_rows = [max_y - list_start_y - 3, 1].max
+
+    if cursor < scroll_offset
+      scroll_offset = cursor
+    elsif cursor >= scroll_offset + visible_rows
+      scroll_offset = cursor - visible_rows + 1
+    end
+    max_scroll = [items.length - visible_rows, 0].max
+    scroll_offset = scroll_offset.clamp(0, max_scroll)
+
+    win.attron(Curses::A_BOLD)
+    win.setpos(1, 2)
+    win.addstr("BleachBit / CCleaner-Style Cleanup (curses)"[0, width])
+    win.attroff(Curses::A_BOLD)
+
+    win.setpos(2, 2)
+    win.addstr("j/k: move | Space: toggle | a: all | n: none | Enter: run | q: cancel"[0, width])
+
+    slice = items[scroll_offset, visible_rows] || []
+    slice.each_with_index do |item, idx_off|
+      idx = scroll_offset + idx_off
+      y = list_start_y + idx_off
+      mark = selected[idx] ? "[*]" : "[ ]"
+      line = "  #{mark} #{item[:label]}".ljust(width)[0, width]
+      win.setpos(y, 2)
+      if idx == cursor && Curses.has_colors?
+        win.attron(Curses::color_pair(1) | Curses::A_BOLD)
+        win.addstr(line)
+        win.attroff(Curses::color_pair(1) | Curses::A_BOLD)
+      else
+        win.attron(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+        win.addstr(line)
+        win.attroff(Curses::color_pair(2)) if selected[idx] && Curses.has_colors?
+      end
+    end
+
+    status_y = [list_start_y + slice.length + 1, max_y - 2].min
+    win.setpos(status_y, 2)
+    win.addstr("Selected: #{selected.count(true)}/#{items.length}")
+
+    win.refresh
+    ch = win.getch
+
+    case ch
+    when Curses::KEY_UP, "k", "K"
+      cursor = (cursor - 1) % items.length
+    when Curses::KEY_DOWN, "j", "J"
+      cursor = (cursor + 1) % items.length
+    when " "
+      selected[cursor] = !selected[cursor]
+    when "a", "A"
+      selected.fill(true)
+    when "n", "N"
+      selected.fill(false)
+    when 10, 13, Curses::KEY_ENTER
+      confirmed = true
+      break
+    when "q", "Q", 27
+      confirmed = false
+      break
+    end
+  end
+
+  confirmed ? items.each_with_index.filter_map { |it, i| it[:id] if selected[i] } : nil
+ensure
+  Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def do_bleachbit_cleanup(distro = "other", pms = {})
+  home = caller_home_dir.to_s
+  return false if home.empty? || !Dir.exist?(home)
+
+  chosen_ids = select_bleachbit_curses(BLEACHBIT_ITEMS)
+  return true if chosen_ids.nil? || chosen_ids.empty?
+
+  chosen_profiles = nil
+  if chosen_ids.include?(:browser_cache) || chosen_ids.include?(:browser_sqlite_vacuum)
+    all_profs = discover_browser_profiles(home)
+    chosen_profiles = all_profs.empty? ? [] : (select_browser_profiles_curses(all_profs) || [])
+  end
+
+  if chosen_ids.include?(:browser_sqlite_vacuum)
+    need_cmd("sqlite3", distro, pms)
+  end
+
+  all_ok = true
+  chosen_ids.each do |id|
+    case id
+    when :browser_cache
+      (chosen_profiles || []).each do |prof|
+        cdir = prof[:cache_dir]
+        next unless cdir && Dir.exist?(cdir)
+
+        say "  Clearing cache for [#{prof[:browser]}] #{prof[:profile_name]}..."
+        all_ok = false unless run_human_logged("/bin/sh", "-c", "find #{cdir.shellescape} -mindepth 1 -maxdepth 4 -exec rm -rf {} +")
+      end
+    when :browser_sqlite_vacuum
+      if which("sqlite3") && chosen_profiles && !chosen_profiles.empty?
+        dbs = chosen_profiles.flat_map { |p| Dir.glob(File.join(p[:profile_dir], "**", "*.sqlite")) }.select { |f| File.file?(f) }.uniq
+        dbs.each { |db| run_human_logged("sqlite3", db, "VACUUM;") }
+      end
+    when :user_trash
+      trash_dir = File.join(home, ".local", "share", "Trash")
+      if Dir.exist?(trash_dir)
+        all_ok = false unless run_human_logged("/bin/sh", "-c", "rm -rf #{File.join(trash_dir, 'files').shellescape}/* #{File.join(trash_dir, 'info').shellescape}/* #{File.join(trash_dir, 'expunged').shellescape}/* 2>/dev/null || true")
+      end
+    when :clipboard_clear
+      clear_clipboard(distro, pms)
+    when :flatpak_app_cache
+      Dir.glob(File.join(home, ".var", "app", "*", "cache")).each do |cdir|
+        next unless Dir.exist?(cdir)
+
+        all_ok = false unless run_human_logged("/bin/sh", "-c", "rm -rf #{cdir.shellescape}/* 2>/dev/null || true")
+      end
+    when :startup_apps_audit
+      entries = discover_startup_entries(home)
+      to_disable = select_startup_to_disable_curses(entries)
+      (to_disable || []).each { |ent| all_ok = false unless disable_startup_entry(ent, home) }
+    when :broken_desktop_shortcuts
+      find_broken_desktop_shortcuts(home).each { |p| all_ok = false unless run_human_logged("rm", "-f", p) }
+    when :broken_symlinks
+      find_broken_symlinks(home).each { |p| all_ok = false unless run_human_logged("rm", "-f", p) }
+    when :recent_docs
+      recent_file = File.join(home, ".local", "share", "recently-used.xbel")
+      all_ok = false unless run_human_logged("rm", "-f", recent_file) if File.exist?(recent_file)
+    when :non_browser_cache
+      cache_root = File.join(home, ".cache")
+      if Dir.exist?(cache_root)
+        cmd = "for entry in #{cache_root.shellescape}/*; do [ -e \"$entry\" ] || continue; bn=$(basename \"$entry\"); case \"$bn\" in mozilla|google-chrome|chromium|BraveSoftware|microsoft-edge|thumbnails) continue ;; esac; rm -rf \"$entry\"; done"
+        all_ok = false unless run_human_logged("/bin/sh", "-c", cmd)
+      end
+    when :user_logs_and_temp
+      user_name = target_non_root_user || current_uid_name
+      targets = Dir.glob(File.join(home, ".local", "state", "**", "*.log")) +
+                Dir.glob(File.join(home, ".local", "share", "CrashReports", "**", "*")) +
+                Dir.glob(File.join(home, ".cache", "abrt", "**", "*"))
+      if user_name && !user_name.empty?
+        pw = Etc.getpwnam(user_name) rescue nil
+        if pw
+          Dir.glob("/tmp/*").each do |p|
+            st = File.lstat(p) rescue nil
+            targets << p if st && st.uid == pw.uid && !File.basename(p).start_with?("gem_ruby")
+          end
+        end
+      end
+      targets.select { |p| File.exist?(p) }.uniq.each { |t| all_ok = false unless run_human_logged("rm", "-rf", t) }
+    when :empty_dirs
+      removed = remove_empty_directories(home)
+      say "  Removed #{removed} empty directory(ies)."
+    end
+  end
+
+  all_ok
+end
+
+# wine & winetricks functions with auto-install
+def detect_wine_verbs(wineprefix)
+  verbs = []
+  log_file = File.join(wineprefix, "winetricks.log")
+  verbs.concat(File.readlines(log_file, chomp: true).map(&:strip).reject(&:empty?)) if File.readable?(log_file)
+  if which("winetricks") && Dir.exist?(wineprefix)
+    out, st = Open3.capture2({ "WINEPREFIX" => wineprefix }, "winetricks", "list-installed", err: File::NULL)
+    if st.success?
+      out.lines.each do |line|
+        tok = line.strip.split(/\s+/).first.to_s
+        verbs << tok unless tok.empty? || tok.end_with?(":")
+      end
+    end
+  end
+  verbs.uniq
+end
+
+def do_winetricks_self_update(distro = "other", pms = {})
+  return false unless need_cmd("winetricks", distro, pms)
+  return true unless confirm_curses(title: "Run 'sudo winetricks --self-update'?", yes_label: "Update winetricks", no_label: "Cancel")
+
+  run_priv_logged("winetricks", "--self-update")
+end
+
+def do_wine_wipe_and_reinstall_verbs(distro = "other", pms = {})
+  home = caller_home_dir.to_s
+  wineprefix = File.join(home, ".wine")
+  return true unless Dir.exist?(wineprefix)
+  return true unless confirm_curses(title: "Wipe #{wineprefix} and silently reinstall its verbs?", yes_label: "Wipe & reinstall verbs", no_label: "Cancel")
+
+  need_cmd("winetricks", distro, pms)
+  need_cmd("wineboot", distro, pms)
+
+  verbs = detect_wine_verbs(wineprefix)
+  wlog = File.join(wineprefix, "winetricks.log")
+  backup_config_file(wlog) if File.exist?(wlog)
+  return false unless run_human_logged("rm", "-rf", wineprefix)
+
+  run_human_logged("WINEPREFIX=#{wineprefix.shellescape} WINEDEBUG=-all wineboot -u") if which("wineboot")
+  return true if verbs.empty?
+  return false unless which("winetricks")
+
+  run_human_logged("WINEPREFIX=#{wineprefix.shellescape} WINEDEBUG=-all winetricks -q -unattended #{verbs.map(&:shellescape).join(' ')}")
+end
+
+def do_wine_wipe_only
+  home = caller_home_dir.to_s
+  wineprefix = File.join(home, ".wine")
+  return true unless Dir.exist?(wineprefix)
+  return true unless confirm_curses(title: "PERMANENTLY WIPE #{wineprefix} (no verb retention)?", yes_label: "Yes, wipe completely", no_label: "Cancel")
+
+  run_human_logged("rm", "-rf", wineprefix)
 end
 
 # find running apt or dpkg processes
@@ -3162,7 +4604,32 @@ rescue StandardError => e
   false
 end
 
-# sort and deduplicate ~/.bash_history after backing it up
+BASH_HISTORY_MODES = [
+  { key: :alphabetical, label: "Alphabetical unique sort (sort -u)" },
+  { key: :chronological, label: "Chronological order with deduplication (awk '!seen[$0]++')" }
+].freeze
+
+def select_bash_history_mode
+  if HAS_CURSES && File.readable?("/dev/tty")
+    choice = select_one_curses(BASH_HISTORY_MODES, title: "Select Bash History Sort Order")
+    return choice ? choice[:key] : nil
+  end
+
+  return :alphabetical unless File.readable?("/dev/tty")
+
+  say "  Select bash history sort order:"
+  say "    1. Alphabetical unique sort (sort -u)"
+  say "    2. Chronological order with deduplication"
+  raw = ask_tty("Choice [1/2/q]: ")&.strip&.downcase
+  case raw
+  when "1", "a", "alpha", "alphabetical" then :alphabetical
+  when "2", "c", "chrono", "chronological" then :chronological
+  when "q", "quit", "cancel" then nil
+  else :alphabetical
+  end
+end
+
+# sort and deduplicate ~/.bash_history using curses choice (alphabetical vs chronological)
 def do_bash_history_sort
   home = caller_home_dir.to_s
   if home.empty?
@@ -3176,14 +4643,22 @@ def do_bash_history_sort
     return true
   end
 
-  unless which("sort")
-    warn_say "  sort command not found; skipping bash history sort."
-    return false
+  mode = select_bash_history_mode
+  if mode.nil?
+    say "  Cancelled bash history sort."
+    return true
   end
 
   backup_config_file(hist)
-  cmd = "tmp=$(mktemp) && sort -u #{hist.shellescape} > \"$tmp\" && mv \"$tmp\" #{hist.shellescape}"
-  run_human_logged("/bin/sh", "-c", cmd)
+  filter_cmd = case mode
+               when :chronological
+                 "awk '!seen[$0]++' #{hist.shellescape}"
+               else
+                 "sort -u #{hist.shellescape}"
+               end
+
+  say "  Sorting #{hist} (#{mode})..."
+  run_human_logged("/bin/sh", "-c", "tmp=$(mktemp) && #{filter_cmd} > \"$tmp\" && mv \"$tmp\" #{hist.shellescape}")
 end
 
 # run fstrim on supported filesystems
@@ -3258,7 +4733,7 @@ def select_steps_curses(steps)
 
     win.attron(Curses::A_BOLD)
     win.setpos(1, 2)
-    win.addstr("System Maintenance Selection (Categories A / B / C)")
+    win.addstr("System Maintenance Selection (Categories A / B / C - rev #{SCRIPT_REVISION})")
     win.attroff(Curses::A_BOLD)
 
     win.setpos(2, 2)
@@ -3468,9 +4943,10 @@ all_steps = [
   { category: cat_a, default_selected: true, title: "Filesystem trim", fn: -> { do_filesystem_trim(distro, pms) } },
   { category: cat_a, default_selected: true, title: "Git repositories in ~/build", fn: -> { do_git_repos_update(distro, pms) } },
   { category: cat_a, default_selected: true, title: "Thumbnail cleanup", fn: -> { do_thumbnail_cleanup } },
-  { category: cat_a, default_selected: true, title: "Bash history alphabetical sort", fn: -> { do_bash_history_sort } },
+  { category: cat_a, default_selected: true, title: "Bash history sort (curses)", fn: -> { do_bash_history_sort } },
 
   # setup tasks
+  { category: cat_b, default_selected: false, title: "pip updates (user/system/both)", fn: -> { do_pip_updates(distro, pms) } },
   { category: cat_b, default_selected: false, title: "Kernel headers", fn: -> { do_kernel_modules(distro, pms) } },
   { category: cat_b, default_selected: false, title: "NVIDIA driver setup", fn: -> { do_hybrid_nvidia_setup(distro, pms) } },
   { category: cat_b, default_selected: false, title: "ZRAM & swappiness setup", fn: -> { do_zram_and_swappiness(distro, pms) } },
@@ -3488,7 +4964,16 @@ all_steps = [
 
   # heavy or check tasks
   { category: cat_c, default_selected: false, title: "Drop caches (3)", fn: -> { do_drop_caches } },
-  { category: cat_c, default_selected: false, title: "Aggressive log cleanup", fn: -> { do_logs(distro, pms) } }
+  { category: cat_c, default_selected: false, title: "Aggressive log cleanup", fn: -> { do_logs(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "BleachBit / CCleaner cleanup (curses)", fn: -> { do_bleachbit_cleanup(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "SMART readouts (curses drive picker)", fn: -> { do_smart_readouts(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "ext4 defragmentation (mounted ext4, SSD guard)", fn: -> { do_ext4_defrag(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "Free space erasure (curses modes + SSD warning)", fn: -> { do_free_space_erasure(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "ntfsfix -bd (unmounted NTFS)", fn: -> { do_ntfsfix_unmounted(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "Deleted file free-space scan (save/delete/restore)", fn: -> { do_deleted_file_scan(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "Winetricks self-update (curses)", fn: -> { do_winetricks_self_update(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "Wipe ~/.wine & silently reinstall verbs", fn: -> { do_wine_wipe_and_reinstall_verbs(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "Wipe ~/.wine completely (no verb retention)", fn: -> { do_wine_wipe_only } }
 ]
 
 chosen_entries = select_steps(all_steps, cat_a)
