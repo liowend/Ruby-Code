@@ -2448,7 +2448,7 @@ def prompt_pip_scope
 end
 
 def outdated_pip_packages(pip_cmd, scope)
-  args = [pip_cmd, "list", "--outdated", "--format=json"]
+  args = [pip_cmd, "list", "--outdated", "-v", "--format=json"]
   args << "--user" if scope == :user
 
   out, st = if scope == :user
@@ -2458,7 +2458,19 @@ def outdated_pip_packages(pip_cmd, scope)
             end
   return [] unless st.success? && !out.to_s.strip.empty?
 
-  JSON.parse(out).filter_map { |row| row["name"].to_s.strip }.reject(&:empty?).uniq
+  JSON.parse(out).filter_map do |row|
+    name = row["name"].to_s.strip
+    next if name.empty?
+
+    if scope == :system
+      installer = row["installer"].to_s.strip.downcase
+      location = row["location"].to_s.strip
+      next unless installer == "pip"
+      next if location.start_with?("/usr/lib/python3/dist-packages")
+    end
+
+    name
+  end.uniq
 rescue StandardError
   []
 end
