@@ -1,0 +1,2697 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "etc"
+require "fileutils"
+require "open3"
+require "optparse"
+require "rbconfig"
+require "shellwords"
+require "tempfile"
+require "zlib"
+
+# ============================================================================
+# Easy-to-edit script revision number
+# ============================================================================
+SCRIPT_REVISION = "2026.12.12.3"
+
+SERVICE_USER = "gemruby"
+INSTALL_BIN_PATH = "/usr/local/bin/gem.ruby"
+SUDOERS_PATH = "/etc/sudoers.d/gem-ruby"
+SUDOERS_SERVICE_PATH = "/etc/systemd/system/gem-ruby-sudoers.service"
+SUDOERS_CRON_PATH = "/etc/cron.d/gem-ruby-sudoers"
+
+HAS_CURSES = begin
+  require "curses"
+  true
+rescue LoadError
+  false
+end
+
+NOW = Time.now.to_i
+DAY = 86_400
+RUN_STAMP = Time.now.strftime("%Y%m%d_%H%M%S")
+INSTALLED_CMDS = {}
+
+BACKUP_DIR = File.expand_path("~/backup")
+LOGS_DIR = File.expand_path("~/logs")
+STAMPS_DIR = File.join(LOGS_DIR, ".stamps")
+FileUtils.mkdir_p(BACKUP_DIR)
+FileUtils.mkdir_p(LOGS_DIR)
+FileUtils.mkdir_p(STAMPS_DIR)
+
+def which(cmd)
+  return false if cmd.to_s.empty?
+
+  ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).any? do |dir|
+    next false if dir.empty?
+
+    bin = File.join(dir, cmd)
+    File.file?(bin) && File.executable?(bin)
+  end
+end
+
+def systemd_available?
+  File.directory?("/run/systemd/system") && !!which("systemctl")
+end
+
+def cron_available?
+  !!(which("cron") || which("crond") || which("crontab") || Dir.exist?("/etc/cron.d"))
+end
+
+def say(msg)
+  puts(msg)
+end
+
+def warn_say(msg)
+  warn(msg)
+end
+
+def target_non_root_user
+  candidate = ENV["SUDO_USER"].to_s.strip
+  candidate = Etc.getlogin.to_s.strip if candidate.empty?
+  candidate = ENV["USER"].to_s.strip if candidate.empty?
+  return nil if candidate.empty? || candidate == "root"
+
+  candidate
+end
+
+def active_sudo_users
+  [SERVICE_USER, target_non_root_user].compact.map(&:strip).reject(&:empty?).uniq
+end
+
+def current_script_path
+  src = __FILE__.to_s
+  return nil if src.empty?
+
+  File.expand_path(src)
+rescue StandardError
+  nil
+end
+
+def file_mtime_epoch(path)
+  return nil unless path && File.exist?(path)
+
+  t = File.mtime(path)
+  return nil unless t.respond_to?(:to_i)
+
+  t.to_i
+rescue StandardError
+  nil
+end
+
+def ensure_self_installed_and_synced
+  src_path = current_script_path
+  return unless src_path && File.file?(src_path)
+
+  dest_path = INSTALL_BIN_PATH
+  src_real = File.realpath(src_path) rescue src_path
+  dest_real = File.exist?(dest_path) ? (File.realpath(dest_path) rescue dest_path) : nil
+
+  return if src_real == dest_real
+
+  src_mtime = file_mtime_epoch(src_path)
+  dest_mtime = File.exist?(dest_path) ? file_mtime_epoch(dest_path) : nil
+
+  should_copy = if !File.exist?(dest_path)
+                  true
+                elsif src_mtime.nil? || dest_mtime.nil?
+                  true
+                else
+                  src_mtime > dest_mtime
+                end
+
+  return unless should_copy
+
+  say "Syncing script (rev #{SCRIPT_REVISION}) from #{src_path} -> #{dest_path}..."
+  Tempfile.create("gem_ruby_install") do |tf|
+    tf.write(File.binread(src_path))
+    tf.flush
+    system("sudo", "mkdir", "-p", File.dirname(dest_path), out: File::NULL, err: File::NULL)
+    if system("sudo", "cp", tf.path, dest_path, out: File::NULL, err: File::NULL) &&
+       system("sudo", "chmod", "0755", dest_path, out: File::NULL, err: File::NULL)
+      say "Updated #{dest_path} successfully."
+    else
+      warn_say "Could not update #{dest_path} (check sudo privileges)."
+    end
+  end
+rescue StandardError => e
+  warn_say "Self-install/sync error: #{e.message}"
+end
+
+def sudoers_rule_content
+  users = active_sudo_users
+  runner_cmds = "#{INSTALL_BIN_PATH}, /usr/bin/env ruby #{INSTALL_BIN_PATH}, /usr/bin/ruby #{INSTALL_BIN_PATH}"
+  sudoers_mgmt_cmds = "/usr/bin/tee #{SUDOERS_PATH}, /usr/bin/cp * #{SUDOERS_PATH}, /usr/bin/chmod 0440 #{SUDOERS_PATH}, /usr/bin/rm -f #{SUDOERS_PATH}, /usr/sbin/visudo -c*, /usr/bin/tee #{SUDOERS_CRON_PATH}, /usr/bin/chmod 0644 #{SUDOERS_CRON_PATH}, /usr/bin/rm -f #{SUDOERS_CRON_PATH}"
+
+  lines = [
+    "# Managed by gem.ruby (rev #{SCRIPT_REVISION})"
+  ]
+  users.each do |u|
+    lines << "Defaults:#{u} !requiretty"
+    lines << "#{u} ALL=(ALL) NOPASSWD: #{runner_cmds}, #{sudoers_mgmt_cmds}"
+  end
+  "#{lines.join("\n")}\n"
+end
+
+def sudoers_entry_present?
+  return false unless File.readable?(SUDOERS_PATH)
+
+  content = File.read(SUDOERS_PATH)
+  active_sudo_users.all? do |u|
+    content.include?("#{u} ALL=(ALL) NOPASSWD:") && content.include?(INSTALL_BIN_PATH)
+  end
+rescue StandardError
+  false
+end
+
+def write_validated_sudoers_file(raw_content)
+  visudo_bin = which("visudo") ? which("visudo") : "/usr/sbin/visudo"
+  Tempfile.create("gem_ruby_sudoers") do |tf|
+    tf.write(raw_content)
+    tf.flush
+    system("sudo", "chmod", "0440", tf.path, out: File::NULL, err: File::NULL)
+    valid = !File.executable?(visudo_bin) || system("sudo", visudo_bin, "-c", "-f", tf.path, out: File::NULL, err: File::NULL)
+    return false unless valid
+
+    system("sudo", "cp", tf.path, SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+      system("sudo", "chmod", "0440", SUDOERS_PATH, out: File::NULL, err: File::NULL) &&
+      system("sudo", "chown", "root:root", SUDOERS_PATH, out: File::NULL, err: File::NULL)
+  end
+end
+
+def ensure_service_user_and_sudoers
+  unless system("id", SERVICE_USER, out: File::NULL, err: File::NULL)
+    say "Creating dedicated user '#{SERVICE_USER}'..."
+    if system("sudo", "useradd", "-r", "-s", "/usr/sbin/nologin", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL) ||
+       system("sudo", "useradd", "-r", "-s", "/bin/false", "-c", "gem.ruby service account", SERVICE_USER, out: File::NULL, err: File::NULL)
+      say "Created user '#{SERVICE_USER}'."
+    else
+      warn_say "Failed to create user '#{SERVICE_USER}'."
+    end
+  end
+
+  desired = sudoers_rule_content
+  current = File.readable?(SUDOERS_PATH) ? (File.read(SUDOERS_PATH) rescue "") : ""
+  if !sudoers_entry_present? || current != desired
+    if write_validated_sudoers_file(desired)
+      say "Installed/updated passwordless sudoers rule at #{SUDOERS_PATH}."
+    else
+      warn_say "Failed to install or validate #{SUDOERS_PATH}."
+    end
+  end
+rescue StandardError => e
+  warn_say "User/sudoers setup error: #{e.message}"
+end
+
+def build_sudoers_repair_shell_cmd
+  escaped_user = SERVICE_USER.shellescape
+  invoking_user = target_non_root_user
+  escaped_invoking = invoking_user ? invoking_user.shellescape : nil
+  escaped_sudoers = SUDOERS_PATH.shellescape
+  escaped_bin = INSTALL_BIN_PATH.shellescape
+  escaped_visudo = which("visudo") ? which("visudo").shellescape : "/usr/sbin/visudo"
+
+  user_blocks = [escaped_user, escaped_invoking].compact.uniq.map do |u_esc|
+    "printf 'Defaults:%s !requiretty\\n%s ALL=(ALL) NOPASSWD: %s, /usr/bin/env ruby %s, /usr/bin/ruby %s, /usr/bin/tee %s, /usr/bin/chmod 0440 %s, /usr/bin/rm -f %s\\n' #{u_esc} #{u_esc} #{escaped_bin} #{escaped_bin} #{escaped_bin} #{escaped_sudoers} #{escaped_sudoers} #{escaped_sudoers} >> \"$tmp\""
+  end.join("; ")
+
+  "id #{escaped_user} >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
+  "if [ -x #{escaped_bin} ] && ! grep -qF #{escaped_bin} #{escaped_sudoers} 2>/dev/null; then " \
+  "tmp=$(mktemp); printf '# Managed by gem.ruby watchdog (rev %s)\\n' #{SCRIPT_REVISION.shellescape} > \"$tmp\"; " \
+  "#{user_blocks}; chmod 0440 \"$tmp\"; " \
+  "if #{escaped_visudo} -c -f \"$tmp\" >/dev/null 2>&1; then cp \"$tmp\" #{escaped_sudoers} && chmod 0440 #{escaped_sudoers} && chown root:root #{escaped_sudoers}; fi; " \
+  "rm -f \"$tmp\"; fi"
+end
+
+def ensure_sudoers_cron_fallback
+  unless cron_available?
+    warn_say "systemd is missing and no cron daemon/directory was detected; skipping boot watchdog."
+    return
+  end
+
+  repair_cmd = build_sudoers_repair_shell_cmd
+  cron_content = <<~CRON
+    # Managed by gem.ruby (rev #{SCRIPT_REVISION}) - silent boot fallback when systemd is absent
+    SHELL=/bin/sh
+    PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+    @reboot root /bin/sh -c #{repair_cmd.shellescape} >/dev/null 2>&1
+  CRON
+
+  current_cron = File.exist?(SUDOERS_CRON_PATH) ? (File.read(SUDOERS_CRON_PATH) rescue "") : ""
+  if current_cron != cron_content
+    Tempfile.create("gem_ruby_cron") do |tf|
+      tf.write(cron_content)
+      tf.flush
+      system("sudo", "mkdir", "-p", File.dirname(SUDOERS_CRON_PATH), out: File::NULL, err: File::NULL)
+      if system("sudo", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
+         system("sudo", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
+         system("sudo", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
+        say "systemd not detected; installed silent @reboot cron watchdog at #{SUDOERS_CRON_PATH}."
+      else
+        warn_say "Failed to install silent cron watchdog at #{SUDOERS_CRON_PATH}."
+      end
+    end
+  end
+rescue StandardError => e
+  warn_say "Cron watchdog setup error: #{e.message}"
+end
+
+def ensure_sudoers_watchdog_service
+  unless systemd_available?
+    ensure_sudoers_cron_fallback
+    return
+  end
+
+  watch_cmd = build_sudoers_repair_shell_cmd
+
+  unit_content = <<~UNIT
+    [Unit]
+    Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})
+    After=local-fs.target
+    ConditionPathExists=#{INSTALL_BIN_PATH}
+
+    [Service]
+    Type=oneshot
+    ExecStart=/bin/sh -c #{watch_cmd.shellescape}
+
+    [Install]
+    WantedBy=multi-user.target
+  UNIT
+
+  current_unit = File.exist?(SUDOERS_SERVICE_PATH) ? (File.read(SUDOERS_SERVICE_PATH) rescue "") : ""
+  if current_unit != unit_content
+    Tempfile.create("gem_ruby_service") do |tf|
+      tf.write(unit_content)
+      tf.flush
+      if system("sudo", "cp", tf.path, SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL) &&
+         system("sudo", "chmod", "0644", SUDOERS_SERVICE_PATH, out: File::NULL, err: File::NULL)
+        system("sudo", "systemctl", "daemon-reload", out: File::NULL, err: File::NULL)
+      end
+    end
+  end
+
+  enabled = system("systemctl", "is-enabled", "--quiet", File.basename(SUDOERS_SERVICE_PATH), out: File::NULL, err: File::NULL)
+  unless enabled
+    system("sudo", "systemctl", "enable", File.basename(SUDOERS_SERVICE_PATH), out: File::NULL, err: File::NULL)
+  end
+rescue StandardError => e
+  warn_say "Systemd watchdog setup error: #{e.message}"
+end
+
+ensure_self_installed_and_synced
+ensure_service_user_and_sudoers
+ensure_sudoers_watchdog_service
+
+def parse_cli_options(argv = ARGV)
+  opts = { auto_section_a: false }
+  parser = OptionParser.new do |p|
+    p.banner = "Usage: ruby #{$PROGRAM_NAME} [options]"
+    p.on("-u", "--routine", "Run all Category A (Routine maintenance) steps automatically") do
+      opts[:auto_section_a] = true
+    end
+    p.on("-h", "--help", "Show this help message") do
+      puts p
+      exit 0
+    end
+  end
+  parser.parse!(argv)
+  opts
+end
+
+CLI_OPTS = parse_cli_options(ARGV)
+
+# pack prior run logs into a .gz archive before creating new step logs
+def archive_old_logs(logs_dir)
+  old_logs = Dir.glob(File.join(logs_dir, "*.log")).select { |p| File.file?(p) }.sort
+  return nil if old_logs.empty?
+
+  archive_path = File.join(logs_dir, "logs_#{RUN_STAMP}.tar.gz")
+  rel_names = old_logs.map { |p| File.basename(p) }
+
+  archived = if which("tar")
+               system("tar", "-czf", archive_path, "-C", logs_dir, *rel_names, out: File::NULL, err: File::NULL)
+             else
+               Zlib::GzipWriter.open(archive_path) do |gz|
+                 rel_names.each do |name|
+                   gz.puts "===== FILE: #{name} ====="
+                   gz.write(File.binread(File.join(logs_dir, name)))
+                   gz.puts "\n"
+                 end
+               end
+               true
+             end
+
+  if archived && File.exist?(archive_path) && File.size(archive_path).positive?
+    old_logs.each { |p| FileUtils.rm_f(p) }
+    puts "Archived #{old_logs.length} old log(s) -> #{archive_path}"
+    archive_path
+  else
+    warn "Failed to archive old logs in #{logs_dir}"
+    nil
+  end
+rescue StandardError => e
+  warn "Log archive error: #{e.message}"
+  nil
+end
+
+archive_old_logs(LOGS_DIR)
+
+LOG_LOCKS = Hash.new { |h, k| h[k] = Mutex.new }
+LOG_LOCKS_MUTEX = Mutex.new
+STDOUT_MUTEX = Mutex.new
+
+def step_log_path(label)
+  slug = label.to_s.downcase.gsub(/[^a-z0-9]+/, "_").gsub(/\A_+|_+\z/, "")
+  slug = "step" if slug.empty?
+  File.join(LOGS_DIR, "#{RUN_STAMP}_#{slug}_#{Process.pid}.log")
+end
+
+MAIN_LOG_FILE = step_log_path("run")
+
+def current_log_file
+  Thread.current[:step_log_file] || MAIN_LOG_FILE
+end
+
+def log_line(msg, path = current_log_file)
+  target = path || MAIN_LOG_FILE
+  lock = LOG_LOCKS_MUTEX.synchronize { LOG_LOCKS[target] }
+  lock.synchronize do
+    File.open(target, "a") do |f|
+      f.sync = true
+      f.puts("[#{Time.now.strftime('%Y-%m-%d %H:%M:%S')}] #{msg}")
+    end
+  end
+rescue StandardError
+  nil
+end
+
+def append_log_raw(raw, path = current_log_file)
+  return if raw.to_s.empty?
+
+  target = path || MAIN_LOG_FILE
+  lock = LOG_LOCKS_MUTEX.synchronize { LOG_LOCKS[target] }
+  lock.synchronize do
+    File.open(target, "a") do |f|
+      f.sync = true
+      f.write(raw)
+    end
+  end
+rescue StandardError
+  nil
+end
+
+def ask_tty(prompt)
+  return nil unless File.readable?("/dev/tty")
+
+  STDOUT_MUTEX.synchronize do
+    File.open("/dev/tty", "r+") do |tty|
+      tty.print(prompt)
+      tty.flush
+      tty.gets
+    end
+  end
+end
+
+def wayland_session?
+  !ENV["WAYLAND_DISPLAY"].to_s.strip.empty? || ENV["XDG_SESSION_TYPE"].to_s.strip.downcase == "wayland"
+end
+
+def backup_config_file(path)
+  return nil unless path && File.exist?(path)
+
+  FileUtils.mkdir_p(BACKUP_DIR)
+  stamp = Time.now.strftime("%Y%m%d_%H%M%S")
+  safe_rel = path.sub(/\A\//, "").tr("/", "_")
+  dest = File.join(BACKUP_DIR, "#{safe_rel}.#{stamp}.bak")
+  if system("sudo", "cp", "-a", path, dest, out: File::NULL, err: File::NULL) ||
+     (File.readable?(path) && FileUtils.cp(path, dest, preserve: true))
+    log_line("Backed up '#{path}' -> '#{dest}'")
+    say "  Backed up #{path} -> #{dest}"
+    return dest
+  end
+
+  log_line("Warning: failed to back up '#{path}'")
+  nil
+rescue StandardError => e
+  log_line("Backup error for '#{path}': #{e.message}")
+  nil
+end
+
+# Persistent stamp tracking instead of relying on filesystem atime
+def stamp_file_path(key)
+  safe = key.to_s.downcase.gsub(/[^a-z0-9]+/, "_").gsub(/\A_+|_+\z/, "")
+  File.join(STAMPS_DIR, "#{safe}.stamp")
+end
+
+def stamp_stale?(key, max_age_sec = DAY)
+  path = stamp_file_path(key)
+  return true unless File.exist?(path)
+
+  raw = File.read(path).strip rescue ""
+  recorded = raw.match?(/\A\d+\z/) ? raw.to_i : file_mtime_epoch(path)
+  return true if recorded.nil?
+
+  (NOW - recorded) >= max_age_sec
+rescue StandardError
+  true
+end
+
+def record_stamp!(key)
+  FileUtils.mkdir_p(STAMPS_DIR)
+  File.write(stamp_file_path(key), "#{NOW}\n")
+rescue StandardError
+  nil
+end
+
+# add -v/--verbose where supported so the log gets extra output without spamming stdout
+def verbose_cmd_args(cmd)
+  args = cmd.map(&:to_s)
+  return args if args.empty?
+
+  head = File.basename(args[0])
+  case head
+  when "apt-get"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "dnf"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "pacman"
+    args.include?("--verbose") ? args : args + ["--verbose"]
+  when "yay", "paru"
+    args.include?("--verbose") ? args : args + ["--verbose"]
+  when "brew"
+    args.include?("--verbose") || args.include?("-v") ? args : args + ["--verbose"]
+  when "flatpak"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "snap"
+    args.include?("--verbose") ? args : args + ["--verbose"]
+  when "git"
+    if args[1] == "pull" || args[1] == "clone"
+      args.include?("-v") || args.include?("--verbose") ? args : args + ["--verbose"]
+    else
+      args
+    end
+  when "curl"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "wget"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "logrotate"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "fstrim"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
+  when "ldconfig"
+    args.include?("-v") ? args : args + ["-v"]
+  when "dracut"
+    args.include?("-v") || args.include?("--verbose") ? args : args + ["--verbose"]
+  else
+    args
+  end
+end
+
+def run_quiet_logged(*cmd, chdir: nil, log_path: current_log_file)
+  opts = {}
+  opts[:chdir] = chdir if chdir
+
+  actual_cmd = if cmd.length == 1 && cmd[0].is_a?(String)
+                 cmd[0]
+               else
+                 verbose_cmd_args(cmd)
+               end
+
+  log_line("CMD (chdir=#{chdir || Dir.pwd}): #{actual_cmd.is_a?(Array) ? actual_cmd.join(' ') : actual_cmd}", log_path)
+  out, status = if actual_cmd.is_a?(String)
+                  Open3.capture2e(actual_cmd, **opts)
+                else
+                  Open3.capture2e(*actual_cmd, **opts)
+                end
+
+  append_log_raw(out, log_path)
+  log_line("[exit=#{status.exitstatus}]", log_path)
+
+  status.success?
+rescue StandardError => e
+  log_line("CMD ERROR: #{e.message}", log_path)
+  false
+end
+
+# run directly on the terminal so prompts and package removals stay visible
+def run_interactive_logged(*cmd, chdir: nil, log_path: current_log_file)
+  opts = {}
+  opts[:chdir] = chdir if chdir
+
+  actual_cmd = cmd.length == 1 && cmd[0].is_a?(String) ? cmd[0] : cmd.map(&:to_s)
+  log_line("CMD (interactive, chdir=#{chdir || Dir.pwd}): #{actual_cmd.is_a?(Array) ? actual_cmd.join(' ') : actual_cmd}", log_path)
+
+  ok = STDOUT_MUTEX.synchronize do
+    if actual_cmd.is_a?(String)
+      system(actual_cmd, **opts)
+    else
+      system(*actual_cmd, **opts)
+    end
+  end
+
+  code = $CHILD_STATUS&.exitstatus || (ok ? 0 : 1)
+  log_line("[interactive exit=#{code}]", log_path)
+  !!ok
+rescue StandardError => e
+  log_line("CMD ERROR: #{e.message}", log_path)
+  false
+end
+
+def read_os_release
+  return {} unless File.readable?("/etc/os-release")
+
+  File.readlines("/etc/os-release", chomp: true).each_with_object({}) do |line, acc|
+    next if line.strip.empty? || line.lstrip.start_with?("#")
+
+    k, v = line.split("=", 2)
+    next unless k && v
+
+    acc[k] = v.sub(/\A(["'])(.*)\1\z/, '\2')
+  end
+end
+
+def detect_distro(os_rel)
+  tokens = " #{os_rel['ID']} #{os_rel['ID_LIKE']} ".downcase
+  return "debian" if tokens.include?(" debian ") || tokens.include?(" ubuntu ") || tokens.include?(" linuxmint ")
+  return "arch" if tokens.include?(" arch ")
+  return "fedora" if tokens.include?(" fedora ")
+
+  "other"
+end
+
+def linux_mint?(os_rel)
+  tokens = " #{os_rel['ID']} #{os_rel['ID_LIKE']} ".downcase
+  tokens.include?(" linuxmint ") || tokens.include?(" mint ")
+end
+
+def modern_ubuntu?(os_rel)
+  return false if linux_mint?(os_rel)
+
+  id = os_rel["ID"].to_s.strip.downcase
+  return false unless id == "ubuntu"
+
+  ver = os_rel["VERSION_ID"].to_s.strip
+  match = ver.match(/\A(\d+)\.(\d+)/)
+  return true unless match
+
+  major = match[1].to_i
+  minor = match[2].to_i
+  (major > 20) || (major == 20 && minor >= 4) || (major == 19 && minor >= 10)
+end
+
+def deb_codename(os_rel)
+  name = os_rel["UBUNTU_CODENAME"] || os_rel["VERSION_CODENAME"] || ""
+  if name.empty? && which("lsb_release")
+    out, st = Open3.capture2("lsb_release", "-cs", err: File::NULL)
+    name = out.strip if st.success?
+  end
+  name
+end
+
+PKG_MAP = {
+  ["debian", "pgrep"] => "procps",
+  ["debian", "fuser"] => "psmisc",
+  ["debian", "curl"] => "curl",
+  ["debian", "wget"] => "wget",
+  ["debian", "gpg"] => "gpg",
+  ["debian", "lsb_release"] => "lsb-release",
+  ["debian", "logrotate"] => "logrotate",
+  ["debian", "fstrim"] => "util-linux",
+  ["arch", "pgrep"] => "procps-ng",
+  ["arch", "fuser"] => "psmisc",
+  ["arch", "curl"] => "curl",
+  ["arch", "wget"] => "wget",
+  ["arch", "gpg"] => "gnupg",
+  ["arch", "lsb_release"] => "lsb-release",
+  ["arch", "paccache"] => "pacman-contrib",
+  ["arch", "logrotate"] => "logrotate",
+  ["arch", "fstrim"] => "util-linux",
+  ["fedora", "pgrep"] => "procps-ng",
+  ["fedora", "fuser"] => "psmisc",
+  ["fedora", "curl"] => "curl",
+  ["fedora", "wget"] => "wget",
+  ["fedora", "gpg"] => "gnupg2",
+  ["fedora", "lsb_release"] => "redhat-lsb-core",
+  ["fedora", "logrotate"] => "logrotate",
+  ["fedora", "fstrim"] => "util-linux"
+}.freeze
+
+FLATPAK_PKGS = {
+  "debian" => ["flatpak"],
+  "arch" => ["flatpak"],
+  "fedora" => ["flatpak"]
+}.freeze
+
+def need_cmd(cmd, distro, pms)
+  return true if which(cmd)
+  return false if INSTALLED_CMDS[cmd]
+
+  INSTALLED_CMDS[cmd] = true
+  pkg = PKG_MAP[[distro, cmd]]
+  return false unless pkg
+
+  say "  Installing missing '#{cmd}' via #{pkg}..."
+  ok = case distro
+       when "debian"
+         pms[:apt] && run_quiet_logged("sudo", "apt-get", "install", "-y", pkg)
+       when "arch"
+         pms[:pacman] && run_quiet_logged("sudo", "pacman", "-S", "--noconfirm", "--needed", pkg)
+       when "fedora"
+         pms[:dnf] && run_quiet_logged("sudo", "dnf", "install", "-y", pkg)
+       else
+         false
+       end
+
+  ok && which(cmd)
+end
+
+def run_retry(tries, wait_sec, *cmd, chdir: nil, interactive: false)
+  1.upto(tries) do |n|
+    ok = if interactive
+           run_interactive_logged(*cmd, chdir: chdir)
+         else
+           run_quiet_logged(*cmd, chdir: chdir)
+         end
+    return true if ok
+
+    if n == tries
+      warn_say "  Failed after #{tries} tries: #{cmd.is_a?(Array) ? cmd.join(' ') : cmd}"
+      return false
+    end
+
+    say "  Retry #{n}/#{tries} in #{wait_sec}s..."
+    sleep wait_sec
+  end
+end
+
+def apt_pids(distro, pms)
+  return [] unless need_cmd("pgrep", distro, pms)
+
+  skip = [Process.pid, Process.ppid]
+  names = %w[apt apt-get dpkg unattended-upgr unattended-upgrade]
+  names.flat_map do |n|
+    out, st = Open3.capture2("pgrep", "-x", n, err: File::NULL)
+    st.success? ? out.split.map(&:to_i) : []
+  end.select { |pid| pid > 0 && !skip.include?(pid) }
+   .uniq
+   .sort
+end
+
+def stop_apt_procs(distro, pms)
+  pids = apt_pids(distro, pms)
+  return true if pids.empty?
+
+  say "  Stopping running apt/dpkg processes (#{pids.join(', ')})..."
+  pids.each { |pid| run_quiet_logged("sudo", "kill", "-TERM", pid.to_s) }
+  5.times do
+    return true if apt_pids(distro, pms).empty?
+
+    sleep 1
+  end
+
+  rem = apt_pids(distro, pms)
+  unless rem.empty?
+    warn_say "  SIGKILLing remaining apt/dpkg processes: #{rem.join(' ')}"
+    rem.each { |pid| run_quiet_logged("sudo", "kill", "-KILL", pid.to_s) }
+    sleep 1
+  end
+  apt_pids(distro, pms).empty?
+end
+
+def update_aur(pms)
+  if Process.euid.zero?
+    say "  Running as root; skipping AUR."
+    return true
+  end
+
+  helper = [:yay, :paru].find { |h| pms[h] || which(h.to_s) }
+  if helper
+    pms[helper] = true
+    run_retry(2, 5, helper.to_s, "-Syu", "--noconfirm")
+  else
+    say "  No yay/paru found; skipping AUR."
+    true
+  end
+end
+
+def arch_kernel_headers_pkg(kver = Etc.uname[:release].to_s)
+  s = kver.to_s.downcase
+  if s.include?("-lts")
+    "linux-lts-headers"
+  elsif s.include?("-zen")
+    "linux-zen-headers"
+  elsif s.include?("-hardened")
+    "linux-hardened-headers"
+  else
+    "linux-headers"
+  end
+end
+
+def arch_headers_pkg_for_kernel_pkg(kernel_pkg)
+  pkg = kernel_pkg.to_s.strip
+  return nil if pkg.empty?
+
+  if pkg == "linux"
+    "linux-headers"
+  elsif pkg.end_with?("-headers")
+    pkg
+  else
+    "#{pkg}-headers"
+  end
+end
+
+# Only match actual Arch kernel packages; explicitly exclude linux-firmware*
+def arch_installed_kernel_pkgs(pms)
+  return [] unless pms[:pacman]
+
+  out, st = Open3.capture2("pacman", "-Qq", err: File::NULL)
+  return [] unless st.success?
+
+  out.lines.map(&:strip).select do |pkg|
+    next false unless pkg == "linux" || pkg.start_with?("linux-")
+    next false if pkg.start_with?("linux-firmware")
+    next false if pkg.end_with?("-headers", "-docs", "-debug")
+
+    !pkg.match?(/\Alinux-(?:firmware(?:-[a-z0-9-]+)?|api-headers|headers|docs|debug|man|tools|utils|pam|audit|atm|selinux|xattr|kaudit|keyring)\z/)
+  end.uniq.sort
+end
+
+def arch_pkg_installed?(pms, pkg)
+  return false if pkg.to_s.empty? || !pms[:pacman]
+
+  run_quiet_logged("pacman", "-Qq", pkg)
+end
+
+def arch_needed_headers_pkgs(pms, kver = Etc.uname[:release].to_s)
+  pkgs = []
+  active_hdr = arch_kernel_headers_pkg(kver)
+  pkgs << active_hdr unless active_hdr.to_s.empty?
+
+  installed_kernels = arch_installed_kernel_pkgs(pms)
+  other_kernels = installed_kernels.reject { |kp| arch_headers_pkg_for_kernel_pkg(kp) == active_hdr }
+  unless other_kernels.empty?
+    say "  Found additional installed Arch kernel package(s) not currently running: #{other_kernels.join(', ')}"
+  end
+
+  other_kernels.each do |kp|
+    hdr = arch_headers_pkg_for_kernel_pkg(kp)
+    pkgs << hdr if hdr
+  end
+
+  pkgs.uniq.reject { |hdr| arch_pkg_installed?(pms, hdr) }
+end
+
+def has_headers?(distro, pms)
+  kver = Etc.uname[:release].to_s
+  return false if kver.empty?
+
+  case distro
+  when "debian"
+    return true if File.exist?("/lib/modules/#{kver}/build/Makefile")
+
+    pms[:dpkg] && run_quiet_logged("dpkg", "-s", "linux-headers-#{kver}")
+  when "arch"
+    arch_needed_headers_pkgs(pms, kver).empty?
+  when "fedora"
+    return true if File.exist?("/lib/modules/#{kver}/build/Makefile")
+
+    which("rpm") && run_quiet_logged("rpm", "-q", "kernel-devel-#{kver}")
+  else
+    false
+  end
+end
+
+def install_headers(distro, pms)
+  kver = Etc.uname[:release].to_s
+  if has_headers?(distro, pms)
+    say "  Kernel headers already present (#{kver})."
+    return true
+  end
+
+  say "  Installing kernel headers for #{kver.empty? ? 'active kernel' : kver}..."
+  case distro
+  when "debian"
+    return false unless pms[:apt]
+
+    pkgs = ["build-essential", "dkms"]
+    (kver.empty? ? ["linux-headers-generic"] : ["linux-headers-#{kver}", "linux-headers-generic"]).any? do |hdr|
+      run_quiet_logged("sudo", "apt-get", "install", "-y", hdr, *pkgs)
+    end
+  when "arch"
+    return false unless pms[:pacman]
+
+    missing_hdrs = arch_needed_headers_pkgs(pms, kver)
+    return true if missing_hdrs.empty?
+
+    say "  Detected Arch kernel '#{kver}'; installing headers package(s): #{missing_hdrs.join(', ')}..."
+    all_ok = true
+    missing_hdrs.each do |hdr|
+      ok = run_quiet_logged("sudo", "pacman", "-S", "--noconfirm", "--needed", hdr)
+      all_ok &&= ok
+    end
+    all_ok
+  when "fedora"
+    return false unless pms[:dnf]
+
+    pkgs = ["kernel-headers", "dkms"]
+    (kver.empty? ? ["kernel-devel"] : ["kernel-devel-#{kver}", "kernel-devel"]).any? do |hdr|
+      run_quiet_logged("sudo", "dnf", "install", "-y", hdr, *pkgs)
+    end
+  else
+    warn_say "  Cannot auto-install headers on '#{distro}'."
+    false
+  end
+
+  has_headers?(distro, pms)
+end
+
+def install_fedora_vbox_kernel_pkgs(pms)
+  return false unless pms[:dnf]
+
+  kver = Etc.uname[:release].to_s
+  say "  Installing Fedora kernel-headers and kernel-devel..."
+  base_ok = run_retry(2, 5, "sudo", "dnf", "install", "-y", "kernel-headers", "kernel-devel")
+  if !kver.empty?
+    run_quiet_logged("sudo", "dnf", "install", "-y", "kernel-devel-#{kver}")
+  end
+  base_ok
+end
+
+def vbox_present?(distro, pms)
+  return true if %w[vboxmanage VBoxManage vboxconfig].any? { |c| which(c) } || File.executable?("/sbin/vboxconfig")
+  return true if File.executable?("/usr/lib/virtualbox/vboxdrv.sh")
+
+  case distro
+  when "debian"
+    if pms[:dpkg]
+      out, st = Open3.capture2("dpkg", "-l", err: File::NULL)
+      st.success? && out.lines.any? { |l| l.match?(/^ii\s+virtualbox(-[a-z0-9.+-]+)?(\s|$)/) }
+    else
+      false
+    end
+  when "arch"
+    pms[:pacman] && run_quiet_logged("pacman", "-Qs", "virtualbox")
+  when "fedora"
+    which("rpm") && run_quiet_logged("rpm", "-q", "VirtualBox")
+  else
+    false
+  end
+end
+
+def fetch_url(url, dest)
+  need_cmd("curl", "other", {})
+  if which("curl")
+    run_quiet_logged("sudo", "curl", "-fsSL", url, "-o", dest)
+  elsif which("wget")
+    run_quiet_logged("sudo", "wget", "-q", url, "-O", dest)
+  else
+    false
+  end
+end
+
+# install VirtualBox and DKMS build prerequisites on Arch Linux matching active + installed kernels
+def install_arch_vbox_dkms_deps(pms)
+  return false unless pms[:pacman]
+
+  kver = Etc.uname[:release].to_s
+  missing_hdrs = arch_needed_headers_pkgs(pms, kver)
+  active_hdr = arch_kernel_headers_pkg(kver)
+  hdr_list = missing_hdrs.empty? ? [active_hdr] : missing_hdrs
+  say "  Installing virtualbox-host-dkms, #{hdr_list.join(', ')}, gcc, make, and dkms..."
+  run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed",
+            "virtualbox-host-dkms", *hdr_list, "gcc", "make", "dkms")
+end
+
+def prompt_vbox_install_choice
+  say "  VirtualBox is not installed. Choose an installation option:"
+  say "    [1] distro   - Install from distro package manager"
+  say "    [2] upstream - Add upstream VirtualBox repository and install VirtualBox"
+  say "    [3] skip     - Skip VirtualBox installation"
+
+  loop do
+    raw = ask_tty("Select VirtualBox installation option [1=distro / 2=upstream / 3=skip]: ")
+    return :skip if raw.nil?
+
+    case raw.strip.downcase
+    when "1", "d", "distro", "pkg", "package"
+      return :distro
+    when "2", "u", "upstream", "repo"
+      return :upstream
+    when "3", "s", "skip", "n", "no", "q"
+      return :skip
+    else
+      say "  Enter 1 (distro), 2 (upstream), or 3 (skip)."
+    end
+  end
+end
+
+def install_vbox_from_distro(distro, pms)
+  case distro
+  when "debian"
+    return false unless pms[:apt]
+
+    run_retry(2, 5, "sudo", "apt-get", "update") &&
+      run_quiet_logged("sudo", "apt-get", "install", "-y", "virtualbox")
+  when "fedora"
+    return false unless pms[:dnf]
+
+    run_quiet_logged("sudo", "dnf", "install", "-y", "VirtualBox")
+  when "arch"
+    ok = if pms[:pacman]
+           run_quiet_logged("sudo", "pacman", "-S", "--noconfirm", "--needed", "virtualbox") &&
+             install_arch_vbox_dkms_deps(pms)
+         else
+           false
+         end
+    unless vbox_present?(distro, pms) || Process.euid.zero?
+      helper = [:yay, :paru].find { |h| pms[h] || which(h.to_s) }
+      ok = run_quiet_logged(helper.to_s, "-S", "--noconfirm", "virtualbox") if helper
+    end
+    ok
+  else
+    warn_say "  No distro package install support for '#{distro}'."
+    false
+  end
+end
+
+def install_vbox_from_upstream(distro, pms, os_rel)
+  case distro
+  when "debian"
+    return false unless pms[:apt]
+
+    need_cmd("lsb_release", distro, pms)
+    suite = deb_codename(os_rel)
+    if suite.empty?
+      warn_say "  Unknown Debian/Ubuntu codename; skipping VirtualBox repo."
+      return false
+    end
+
+    need_cmd("gpg", distro, pms)
+    need_cmd("curl", distro, pms) || need_cmd("wget", distro, pms)
+    key_url = "https://www.virtualbox.org/download/oracle_vbox_2016.asc"
+    keyring = "/usr/share/keyrings/oracle-virtualbox.gpg"
+
+    fetched = if which("curl")
+                run_quiet_logged("curl -fsSL #{key_url.shellescape} | sudo gpg --dearmor --yes -o #{keyring.shellescape}")
+              elsif which("wget")
+                run_quiet_logged("wget -qO- #{key_url.shellescape} | sudo gpg --dearmor --yes -o #{keyring.shellescape}")
+              else
+                false
+              end
+
+    unless fetched && which("gpg")
+      warn_say "  Could not fetch/dearmor VirtualBox GPG key."
+      return false
+    end
+
+    arch_out, arch_st = Open3.capture2("dpkg", "--print-architecture", err: File::NULL)
+    arch = arch_st.success? ? arch_out.strip : "amd64"
+    list_path = "/etc/apt/sources.list.d/virtualbox.list"
+    backup_config_file(list_path)
+    line = "deb [arch=#{arch} signed-by=#{keyring}] https://download.virtualbox.org/virtualbox/debian #{suite} contrib\n"
+    Tempfile.create("vbox_list") do |tf|
+      tf.write(line)
+      tf.flush
+      return false unless run_quiet_logged("sudo", "cp", tf.path, list_path)
+    end
+
+    run_retry(2, 5, "sudo", "apt-get", "update") &&
+      (run_quiet_logged("sudo", "apt-get", "install", "-y", "virtualbox-7.2") ||
+       run_quiet_logged("sudo", "apt-get", "install", "-y", "virtualbox-7.1"))
+  when "fedora"
+    return false unless pms[:dnf]
+
+    need_cmd("curl", distro, pms) || need_cmd("wget", distro, pms)
+    repo_path = "/etc/yum.repos.d/virtualbox.repo"
+    backup_config_file(repo_path)
+    if fetch_url("https://download.virtualbox.org/virtualbox/rpm/fedora/virtualbox.repo", repo_path)
+      run_retry(2, 5, "sudo", "dnf", "makecache") &&
+        (run_quiet_logged("sudo", "dnf", "install", "-y", "VirtualBox-7.2") ||
+         run_quiet_logged("sudo", "dnf", "install", "-y", "VirtualBox-7.1"))
+    else
+      false
+    end
+  when "arch"
+    say "  Arch Linux uses official pacman/AUR packages rather than a separate VirtualBox upstream repo; using distro install."
+    install_vbox_from_distro(distro, pms)
+  else
+    warn_say "  No upstream VirtualBox repository support for '#{distro}'."
+    false
+  end
+end
+
+def maybe_install_vbox(distro, pms, os_rel)
+  return [true, false] if vbox_present?(distro, pms)
+
+  choice = prompt_vbox_install_choice
+  case choice
+  when :skip
+    say "  Skipping VirtualBox installation."
+    [true, false]
+  when :distro
+    ok = install_vbox_from_distro(distro, pms)
+    [!!ok, !!ok]
+  when :upstream
+    ok = install_vbox_from_upstream(distro, pms, os_rel)
+    [!!ok, !!ok]
+  else
+    [false, false]
+  end
+end
+
+def group_exists?(group_name)
+  return false if group_name.to_s.empty?
+
+  Etc.getgrnam(group_name)
+  true
+rescue ArgumentError
+  false
+end
+
+def ensure_vboxusers_group
+  return true if group_exists?("vboxusers")
+
+  unless which("groupadd")
+    warn_say "  Group 'vboxusers' does not exist and 'groupadd' is not available."
+    return false
+  end
+
+  say "  Group 'vboxusers' not found; creating it..."
+  run_quiet_logged("sudo", "groupadd", "vboxusers") && group_exists?("vboxusers")
+end
+
+def user_in_vboxusers?(username)
+  return false if username.to_s.empty?
+
+  out, st = Open3.capture2("id", "-nG", username, err: File::NULL)
+  st.success? && out.split.include?("vboxusers")
+end
+
+def add_user_to_vboxusers
+  user = target_non_root_user
+  unless user
+    say "  Could not determine non-root user for vboxusers group; skipping usermod."
+    return true
+  end
+
+  unless ensure_vboxusers_group
+    warn_say "  Skipping usermod for '#{user}' because 'vboxusers' group is unavailable."
+    return false
+  end
+
+  if user_in_vboxusers?(user)
+    say "  User '#{user}' is already in vboxusers."
+    return true
+  end
+
+  unless which("usermod")
+    warn_say "  'usermod' command not found; cannot add '#{user}' to vboxusers."
+    return false
+  end
+
+  say "  Adding user '#{user}' to vboxusers group..."
+  if run_quiet_logged("sudo", "usermod", "-aG", "vboxusers", user)
+    say "  Added '#{user}' to vboxusers (log out and back in for group changes to apply to your session)."
+    true
+  else
+    false
+  end
+end
+
+def run_vboxconfig_cmd(force: false)
+  if !force && !stamp_stale?("vboxconfig")
+    say "  vboxconfig run within 24h; skipping."
+    return true
+  end
+
+  ok = if File.executable?("/sbin/vboxconfig")
+         say "  Running /sbin/vboxconfig..."
+         run_quiet_logged("sudo", "/sbin/vboxconfig") ||
+           (which("vboxconfig") && run_quiet_logged("sudo", "vboxconfig")) ||
+           (File.executable?("/usr/lib/virtualbox/vboxdrv.sh") && run_quiet_logged("sudo", "/usr/lib/virtualbox/vboxdrv.sh", "setup"))
+       elsif which("vboxconfig")
+         run_quiet_logged("sudo", "vboxconfig") ||
+           (File.executable?("/usr/lib/virtualbox/vboxdrv.sh") && run_quiet_logged("sudo", "/usr/lib/virtualbox/vboxdrv.sh", "setup"))
+       elsif File.executable?("/usr/lib/virtualbox/vboxdrv.sh")
+         run_quiet_logged("sudo", "/usr/lib/virtualbox/vboxdrv.sh", "setup")
+       else
+         warn_say "  VirtualBox installed, but /sbin/vboxconfig / vboxdrv.sh not found."
+         false
+       end
+
+  record_stamp!("vboxconfig") if ok
+  ok
+end
+
+def load_vboxdrv_module
+  if File.directory?("/sys/module/vboxdrv")
+    say "  vboxdrv kernel module is already loaded."
+    return true
+  end
+
+  say "  Loading vboxdrv kernel module..."
+  run_quiet_logged("sudo", "modprobe", "vboxdrv")
+end
+
+def brew_installed?(pms)
+  return true if pms[:brew] || which("brew")
+
+  %w[/home/linuxbrew/.linuxbrew/bin/brew /opt/homebrew/bin/brew /usr/local/bin/brew].any? do |p|
+    File.file?(p) && File.executable?(p)
+  end
+end
+
+def flatpak_installed?(pms)
+  return true if pms[:flatpak] || which("flatpak")
+
+  %w[/usr/bin/flatpak /bin/flatpak /usr/local/bin/flatpak].any? do |p|
+    File.file?(p) && File.executable?(p)
+  end
+end
+
+def snap_installed?(pms)
+  return true if pms[:snap] || which("snap")
+
+  %w[/usr/bin/snap /bin/snap /snap/bin/snap].any? do |p|
+    File.file?(p) && File.executable?(p)
+  end
+end
+
+def unblock_linux_mint_snapd
+  prefs_dir = "/etc/apt/preferences.d"
+  removed_any = false
+
+  if Dir.exist?(prefs_dir)
+    Dir.glob(File.join(prefs_dir, "*")).sort.each do |path|
+      next unless File.file?(path)
+
+      basename = File.basename(path).downcase
+      content = File.read(path) rescue ""
+      if basename.start_with?("nosnap") || content.match?(/\bPackage:\s*snapd\b/i)
+        backup_config_file(path)
+        if run_quiet_logged("sudo", "rm", "-f", path)
+          say "  Removed Linux Mint snapd block file: #{path}"
+          removed_any = true
+        end
+      end
+    end
+  end
+
+  say "  Linux Mint snapd APT block removed; updating package lists..." if removed_any
+  true
+end
+
+def install_linux_mint_snapd(pms)
+  return false unless pms[:apt]
+
+  unblock_linux_mint_snapd
+  ok = run_retry(2, 5, "sudo", "apt-get", "update") &&
+       run_retry(2, 5, "sudo", "apt-get", "install", "-y", "snapd")
+  return false unless ok
+
+  if systemd_available?
+    run_quiet_logged("sudo", "systemctl", "enable", "--now", "snapd.socket")
+  end
+
+  pms[:snap] = snap_installed?(pms)
+  pms[:snap]
+end
+
+def ensure_snap_installed(distro, pms, os_rel = {})
+  if snap_installed?(pms)
+    pms[:snap] = true
+    return true
+  end
+
+  if modern_ubuntu?(os_rel)
+    say "  Detected Ubuntu #{os_rel['VERSION_ID'] || 'modern release'}; skipping snap reinstall."
+    return false
+  end
+
+  case distro
+  when "arch"
+    if Process.euid.zero?
+      warn_say "  Cannot install AUR package 'snapd' as root; run as a non-root user."
+      return false
+    end
+
+    unless pms[:yay] || which("yay")
+      say "  yay not found; checking/building yay on Arch Linux first..."
+      return false unless do_build_yay_arch(distro, pms)
+    end
+
+    helper = (pms[:yay] || which("yay")) ? "yay" : ([:paru].find { |h| pms[h] || which(h.to_s) }&.to_s)
+    unless helper
+      warn_say "  No AUR helper available to install 'snapd' on Arch Linux."
+      return false
+    end
+
+    pms[helper.to_sym] = true
+    say "  Snap not installed; installing 'snapd' from AUR via #{helper}..."
+    return false unless run_retry(2, 5, helper, "-S", "--noconfirm", "--needed", "snapd")
+
+    if systemd_available?
+      run_quiet_logged("sudo", "systemctl", "enable", "--now", "snapd.socket")
+    end
+
+    snap_bin_dir = "/snap/bin"
+    if File.directory?(snap_bin_dir) && !ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).include?(snap_bin_dir)
+      ENV["PATH"] = "#{ENV.fetch('PATH', '')}#{File::PATH_SEPARATOR}#{snap_bin_dir}"
+    end
+
+    pms[:snap] = snap_installed?(pms)
+    pms[:snap]
+  when "debian"
+    return false unless pms[:apt]
+
+    install_linux_mint_snapd(pms)
+  else
+    false
+  end
+end
+
+# install common utilities for arch linux only
+def do_common_utilities(distro, pms)
+  unless distro == "arch"
+    say "  Common utilities step is for Arch Linux only ('#{distro}' detected); skipping."
+    return true
+  end
+
+  unless pms[:pacman]
+    warn_say "  pacman not available; cannot install bash-completion."
+    return false
+  end
+
+  run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "bash-completion")
+end
+
+def do_enable_rpmfusion(distro, pms)
+  unless distro == "fedora"
+    say "  Not on Fedora ('#{distro}'); skipping RPM Fusion."
+    return true
+  end
+
+  unless pms[:dnf] && which("rpm")
+    warn_say "  dnf or rpm not available; cannot enable RPM Fusion."
+    return false
+  end
+
+  fed_ver, st = Open3.capture2("rpm", "-E", "%fedora", err: File::NULL)
+  fed_ver = fed_ver.strip
+  if !st.success? || fed_ver.empty? || !fed_ver.match?(/\A\d+\z/)
+    warn_say "  Could not determine Fedora release version; skipping RPM Fusion."
+    return false
+  end
+
+  free_url = "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-#{fed_ver}.noarch.rpm"
+  nonfree_url = "https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-#{fed_ver}.noarch.rpm"
+  run_retry(2, 5, "sudo", "dnf", "install", "-y", free_url, nonfree_url)
+end
+
+def do_build_yay_arch(distro, pms)
+  unless distro == "arch"
+    say "  Not on Arch ('#{distro}'); skipping git/yay build."
+    return true
+  end
+
+  if Process.euid.zero?
+    warn_say "  makepkg cannot be run as root; run as a non-root user."
+    return false
+  end
+
+  unless pms[:pacman]
+    warn_say "  pacman not available; cannot install build dependencies."
+    return false
+  end
+
+  unless run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "base-devel", "git")
+    warn_say "  Failed to install base-devel and git."
+    return false
+  end
+
+  if which("yay")
+    pms[:yay] = true
+    say "  yay and build dependencies are already installed."
+    return true
+  end
+
+  build_root = File.expand_path("~/build")
+  FileUtils.mkdir_p(build_root)
+  yay_dir = File.join(build_root, "yay")
+
+  if Dir.exist?(File.join(yay_dir, ".git"))
+    return false unless run_retry(2, 3, "git", "-C", yay_dir, "pull")
+  else
+    FileUtils.rm_rf(yay_dir) if File.exist?(yay_dir)
+    unless run_retry(2, 5, "git", "clone", "https://aur.archlinux.org/yay.git", yay_dir)
+      warn_say "  Failed to clone yay AUR repository."
+      return false
+    end
+  end
+
+  if run_retry(1, 3, "makepkg", "-si", "--noconfirm", chdir: yay_dir)
+    pms[:yay] = which("yay")
+    true
+  else
+    false
+  end
+end
+
+def detect_gpus
+  gpus = []
+  if which("lspci")
+    out, st = Open3.capture2("lspci", "-nn", err: File::NULL)
+    if st.success?
+      out.lines.each do |line|
+        if line.match?(/\b(VGA compatible controller|3D controller|Display controller)\b/i)
+          gpus << line.strip
+        end
+      end
+    end
+  end
+
+  if gpus.empty? && Dir.exist?("/sys/bus/pci/devices")
+    Dir.glob("/sys/bus/pci/devices/*").each do |dev|
+      cls = File.read(File.join(dev, "class")).strip rescue ""
+      next unless cls.start_with?("0x03")
+
+      vendor = File.read(File.join(dev, "vendor")).strip rescue ""
+      device = File.read(File.join(dev, "device")).strip rescue ""
+      gpus << "PCI #{File.basename(dev)} class=#{cls} vendor=#{vendor} device=#{device}"
+    end
+  end
+
+  gpus
+end
+
+# rough check for nvidia series and whether current drivers still cover it
+def classify_nvidia_gpu(gpu_line)
+  s = gpu_line.to_s
+  return nil unless s.match?(/\bnvidia\b/i) || s.include?("0x10de")
+
+  if s.match?(/\b(?:rtx\s*50|50\d0|blackwell)\b/i)
+    { series: "GeForce RTX 50-series (Blackwell)", supported: true }
+  elsif s.match?(/\b(?:rtx\s*40|40\d0|ada\s*lovelace)\b/i)
+    { series: "GeForce RTX 40-series (Ada Lovelace)", supported: true }
+  elsif s.match?(/\b(?:rtx\s*30|30\d0|ampere)\b/i)
+    { series: "GeForce RTX 30-series (Ampere)", supported: true }
+  elsif s.match?(/\b(?:rtx\s*a\d+|quadro\s*rtx|rtx\s*pro)\b/i)
+    { series: "NVIDIA RTX A-series / Workstation", supported: true }
+  elsif s.match?(/\b(?:rtx\s*20|20\d0|turing\s*rtx)\b/i)
+    { series: "GeForce RTX 20-series (Turing)", supported: true }
+  elsif s.match?(/\b(?:gtx\s*16|16[56]0|turing)\b/i)
+    { series: "GeForce GTX 16-series (Turing)", supported: true }
+  elsif s.match?(/\b(?:gtx\s*10|10\d0|pascal)\b/i)
+    { series: "GeForce GTX 10-series (Pascal)", supported: false }
+  elsif s.match?(/\b(?:gtx\s*9|9\d0|maxwell)\b/i)
+    { series: "GeForce GTX 900-series (Maxwell)", supported: false }
+  elsif s.match?(/\b(?:gtx\s*7|7\d0|kepler)\b/i)
+    { series: "GeForce GTX 700-series (Kepler)", supported: false }
+  elsif s.match?(/\b(?:gtx\s*6|6\d0|kepler)\b/i)
+    { series: "GeForce GTX 600-series (Kepler)", supported: false }
+  elsif s.match?(/\b(?:gt\s*[1-9]\d0|fermi|tesla)\b/i)
+    { series: "Older GeForce / Legacy GPU", supported: false }
+  else
+    { series: "Unknown / Unverified NVIDIA series", supported: false }
+  end
+end
+
+def nvidia_module_loaded?
+  return true if File.directory?("/sys/module/nvidia")
+  return true if File.readable?("/proc/modules") && File.read("/proc/modules").lines.any? { |l| l.start_with?("nvidia ") }
+
+  false
+end
+
+def nvidia_pkg_installed?(distro, pms)
+  case distro
+  when "debian"
+    return false unless pms[:dpkg]
+
+    out, st = Open3.capture2("dpkg", "-l", err: File::NULL)
+    return false unless st.success?
+
+    out.lines.any? do |line|
+      line.match?(/^ii\s+(nvidia-driver(?:-[a-z0-9.+-]+)?|nvidia-open(?:-[a-z0-9.+-]+)?|nvidia-dkms(?:-[a-z0-9.+-]+)?|nvidia-kernel-dkms)(\s|$)/)
+    end
+  when "arch"
+    return false unless pms[:pacman]
+
+    out, st = Open3.capture2("pacman", "-Qq", err: File::NULL)
+    return false unless st.success?
+
+    out.lines.map(&:strip).any? { |p| p.match?(/\A(nvidia|nvidia-dkms|nvidia-open|nvidia-open-dkms|nvidia-lts)\z/) }
+  when "fedora"
+    return false unless which("rpm")
+
+    out, st = Open3.capture2("rpm", "-qa", err: File::NULL)
+    return false unless st.success?
+
+    out.lines.any? { |l| l.match?(/\A(akmod-nvidia|xorg-x11-drv-nvidia|kmod-nvidia)/) }
+  else
+    false
+  end
+end
+
+def write_root_file(dest_path, content)
+  backup_config_file(dest_path)
+  dir_path = File.dirname(dest_path)
+  return false unless run_quiet_logged("sudo", "mkdir", "-p", dir_path)
+
+  Tempfile.create("root_file") do |tf|
+    tf.write(content)
+    tf.flush
+    run_quiet_logged("sudo", "cp", tf.path, dest_path) && run_quiet_logged("sudo", "chmod", "0644", dest_path)
+  end
+end
+
+def nvreg_dpm_present?
+  confs = Dir.exist?("/etc/modprobe.d") ? Dir.glob("/etc/modprobe.d/*.conf").sort : []
+  confs.any? do |path|
+    raw = File.read(path) rescue nil
+    next false unless raw
+
+    raw.lines.any? do |line|
+      stripped = line.sub(/#.*\z/, "").strip
+      next false if stripped.empty?
+
+      stripped.match?(/\boptions\s+nvidia\b/) && stripped.match?(/\bNVreg_DynamicPowerManagement\s*=\s*0x02\b/i)
+    end
+  end
+end
+
+def configure_nvidia_gsp_sleep
+  conf_path = "/etc/modprobe.d/nvidia-gsp.conf"
+  if nvreg_dpm_present?
+    say "  NVreg_DynamicPowerManagement=0x02 already configured in /etc/modprobe.d; skipping."
+    return false
+  end
+
+  desired = "options nvidia NVreg_DynamicPowerManagement=0x02\n"
+  write_root_file(conf_path, desired)
+  say "  Wrote #{conf_path} with NVreg_DynamicPowerManagement=0x02."
+  true
+end
+
+def ibt_off_present?
+  grub_d = Dir.exist?("/etc/default/grub.d") ? Dir.glob("/etc/default/grub.d/*.cfg").sort : []
+  grub_default = File.exist?("/etc/default/grub") ? ["/etc/default/grub"] : []
+  entries = %w[/boot/loader/entries /boot/efi/loader/entries /efi/loader/entries]
+              .flat_map { |d| Dir.exist?(d) ? Dir.glob(File.join(d, "*.conf")).sort : [] }
+
+  (grub_d + grub_default + entries).any? do |path|
+    raw = File.read(path) rescue nil
+    next false unless raw
+
+    raw.lines.any? do |line|
+      stripped = line.sub(/#.*\z/, "").strip
+      next false if stripped.empty?
+
+      stripped.split(/[\s"']+/).include?("ibt=off")
+    end
+  end
+end
+
+def configure_bootloader_ibt_off
+  flag = "ibt=off"
+  if ibt_off_present?
+    say "  #{flag} already present in bootloader configuration; skipping."
+    return false
+  end
+
+  updated_any = false
+  grub_d_dir = "/etc/default/grub.d"
+  grub_cfg_file = File.join(grub_d_dir, "99-nvidia-ibt.cfg")
+
+  if Dir.exist?(grub_d_dir) || File.exist?("/etc/default/grub") || which("update-grub") || which("grub-mkconfig") || which("grub2-mkconfig")
+    content = "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT #{flag}\"\n"
+    if write_root_file(grub_cfg_file, content)
+      say "  Wrote #{grub_cfg_file} with #{flag}."
+      if which("update-grub")
+        run_quiet_logged("sudo", "update-grub")
+      elsif which("grub-mkconfig") && File.directory?("/boot/grub")
+        run_quiet_logged("sudo", "grub-mkconfig", "-o", "/boot/grub/grub.cfg")
+      elsif which("grub2-mkconfig")
+        cfg = File.directory?("/boot/grub2") ? "/boot/grub2/grub.cfg" : "/boot/efi/EFI/fedora/grub.cfg"
+        run_quiet_logged("sudo", "grub2-mkconfig", "-o", cfg)
+      end
+      updated_any = true
+    end
+  end
+
+  entries_dirs = %w[/boot/loader/entries /boot/efi/loader/entries /efi/loader/entries]
+  loader_entries = entries_dirs.flat_map { |d| Dir.exist?(d) ? Dir.glob(File.join(d, "*.conf")) : [] }
+  if which("bootctl") || !loader_entries.empty?
+    loader_entries.each do |entry|
+      raw = File.read(entry) rescue nil
+      next unless raw
+
+      changed = false
+      new_lines = raw.lines.map do |line|
+        if line.match?(/^\s*options\b/)
+          tokens = line.split
+          unless tokens.include?(flag)
+            changed = true
+            line = "#{line.sub(/\s+\z/, '')} #{flag}\n"
+          end
+        end
+        line
+      end
+
+      if changed && write_root_file(entry, new_lines.join)
+        say "  Added #{flag} to systemd-boot entry #{entry}."
+        updated_any = true
+      end
+    end
+  end
+
+  warn_say "  No supported bootloader configuration found to add #{flag}." unless updated_any
+  updated_any
+end
+
+def coolbits_enabled?
+  files = []
+  files << "/etc/X11/xorg.conf" if File.file?("/etc/X11/xorg.conf")
+  if Dir.exist?("/etc/X11/xorg.conf.d")
+    files.concat(Dir.glob("/etc/X11/xorg.conf.d/*.conf").sort)
+  end
+
+  files.any? do |path|
+    raw = File.read(path) rescue nil
+    next false unless raw
+
+    raw.lines.any? do |line|
+      stripped = line.sub(/#.*\z/, "").strip
+      next false if stripped.empty?
+
+      stripped.match?(/\bOption\s+"Coolbits"\s+"([1-9]\d*)"/i)
+    end
+  end
+end
+
+def configure_coolbits
+  if wayland_session?
+    say "  Wayland session detected; skipping Coolbits X11 configuration."
+    return false
+  end
+
+  if coolbits_enabled?
+    say "  Coolbits is already enabled in X11 configuration; skipping."
+    return false
+  end
+
+  conf_path = "/etc/X11/xorg.conf.d/20-nvidia-coolbits.conf"
+  content = <<~XORG
+    Section "Device"
+        Identifier     "NVIDIA Card"
+        Driver         "nvidia"
+        Option         "Coolbits" "28"
+    EndSection
+  XORG
+  if write_root_file(conf_path, content)
+    say "  Enabled Coolbits (\"28\") in #{conf_path}."
+    true
+  else
+    false
+  end
+end
+
+def do_hybrid_nvidia_setup(distro, pms)
+  gpus = detect_gpus
+  if gpus.empty?
+    say "  No PCI display controllers detected; skipping hybrid graphics check."
+    return true
+  end
+
+  nvidia_gpus = gpus.filter_map { |g| classify_nvidia_gpu(g) }
+  has_nvidia = !nvidia_gpus.empty?
+  has_igpu = gpus.any? { |g| g.match?(/\b(intel|amd|ati|radeon)\b/i) || %w[0x8086 0x1002].any? { |v| g.include?(v) } }
+  hybrid = has_nvidia && (has_igpu || gpus.length >= 2)
+
+  say "  Detected display devices:"
+  gpus.each { |g| say "    - #{g}" }
+
+  unless has_nvidia
+    say "  No NVIDIA GPU detected; skipping."
+    return true
+  end
+
+  nvidia_gpus.each do |info|
+    say "  NVIDIA card classified as: #{info[:series]}"
+    unless info[:supported]
+      say "  Standard NVIDIA driver installation is not available for #{info[:series]} (supported series include GTX 16-series, RTX 20-series, RTX A-series, and newer)."
+      log_line("SKIP standard NVIDIA setup: unsupported/legacy series '#{info[:series]}'")
+      return true
+    end
+  end
+
+  unless hybrid
+    say "  Hybrid graphics not detected; skipping."
+    return true
+  end
+
+  say "  Hybrid graphics configuration detected."
+  mod_loaded = nvidia_module_loaded?
+  pkg_installed = nvidia_pkg_installed?(distro, pms)
+  say "  Current NVIDIA state: kernel_module_loaded=#{mod_loaded ? 'yes' : 'no'}, package_installed=#{pkg_installed ? 'yes' : 'no'}"
+
+  if mod_loaded || pkg_installed
+    say "  NVIDIA driver already present; skipping driver package installation."
+    apply_tweaks = ask_tty("Check/apply sleep, bootloader, and Xorg tweaks anyway? [y/N]: ")&.strip&.downcase
+    if %w[y yes].include?(apply_tweaks)
+      modprobe_changed = configure_nvidia_gsp_sleep
+      configure_bootloader_ibt_off
+      configure_coolbits
+      do_ldconfig
+      do_initramfs if modprobe_changed
+    end
+    return true
+  end
+
+  answer = ask_tty("Install distro-specific proprietary NVIDIA drivers and sleep/Optimus fixes? [y/N]: ")&.strip&.downcase
+  unless %w[y yes].include?(answer)
+    say "  Skipping proprietary NVIDIA driver installation."
+    return true
+  end
+
+  installed = case distro
+              when "debian"
+                unless pms[:apt]
+                  warn_say "  apt-get not available; cannot install NVIDIA driver."
+                  false
+                else
+                  run_retry(2, 5, "sudo", "apt-get", "update") &&
+                    (run_retry(2, 5, "sudo", "apt-get", "install", "-y", "nvidia-driver-620-open") ||
+                     run_retry(2, 5, "sudo", "apt-get", "install", "-y", "nvidia-driver-620") ||
+                     run_retry(2, 5, "sudo", "apt-get", "install", "-y", "nvidia-driver"))
+                end
+              when "arch"
+                has_headers?(distro, pms) || install_headers(distro, pms)
+                if pms[:pacman]
+                  run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "nvidia") ||
+                    run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "nvidia-dkms")
+                else
+                  warn_say "  pacman not available; cannot install NVIDIA driver."
+                  false
+                end
+              when "fedora"
+                unless pms[:dnf]
+                  warn_say "  dnf not available; cannot install NVIDIA driver."
+                  false
+                else
+                  run_retry(2, 5, "sudo", "dnf", "install", "-y", "akmod-nvidia")
+                end
+              else
+                warn_say "  No automated proprietary NVIDIA driver mapping for '#{distro}'."
+                false
+              end
+
+  return false unless installed
+
+  modprobe_changed = configure_nvidia_gsp_sleep
+  configure_bootloader_ibt_off
+  configure_coolbits
+  do_ldconfig
+  do_initramfs if modprobe_changed
+  true
+end
+
+def total_system_ram_bytes
+  return nil unless File.readable?("/proc/meminfo")
+
+  File.readlines("/proc/meminfo", chomp: true).each do |line|
+    if line.start_with?("MemTotal:")
+      kb = line.split[1].to_i
+      return kb * 1024 if kb.positive?
+    end
+  end
+  nil
+end
+
+def zram_active_devices
+  return [] unless File.readable?("/proc/swaps")
+
+  File.readlines("/proc/swaps", chomp: true).drop(1).filter_map do |line|
+    parts = line.split
+    next if parts.empty?
+
+    dev = parts[0]
+    next unless dev.include?("zram")
+
+    { device: dev, size_kb: parts[2].to_i }
+  end
+end
+
+def zram_installed?
+  return true if %w[zramctl zram-init zram-generator systemd-zram-setup].any? { |c| which(c) }
+  return true if File.exist?("/etc/systemd/zram-generator.conf") || File.exist?("/etc/default/zram-config")
+
+  modprobe_out, st = Open3.capture2("modinfo", "zram", err: File::NULL)
+  return true if st.success? && !modprobe_out.to_s.empty?
+
+  !zram_active_devices.empty?
+end
+
+def zram_configured?
+  %w[
+    /etc/systemd/zram-generator.conf
+    /etc/default/zram-config
+    /etc/conf.d/zram-init
+    /etc/zram.conf
+  ].any? { |p| File.exist?(p) } || !zram_active_devices.empty?
+end
+
+def install_zram_pkg(distro, pms)
+  say "  Installing zram tooling..."
+  case distro
+  when "debian"
+    return false unless pms[:apt]
+
+    run_retry(2, 5, "sudo", "apt-get", "update") &&
+      (run_quiet_logged("sudo", "apt-get", "install", "-y", "systemd-zram-generator") ||
+       run_quiet_logged("sudo", "apt-get", "install", "-y", "zram-tools"))
+  when "arch"
+    return false unless pms[:pacman]
+
+    run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "zram-generator")
+  when "fedora"
+    return false unless pms[:dnf]
+
+    run_retry(2, 5, "sudo", "dnf", "install", "-y", "zram-generator")
+  else
+    warn_say "  No automatic zram package mapping for '#{distro}'."
+    false
+  end
+end
+
+def write_zram_generator_percent(pct)
+  conf_path = "/etc/systemd/zram-generator.conf"
+  content = <<~ZRAM
+    [zram0]
+    zram-fraction = #{(pct / 100.0).round(2)}
+    compression-algorithm = zstd
+  ZRAM
+  return false unless write_root_file(conf_path, content)
+
+  say "  Wrote #{conf_path} with #{pct}% of total system RAM."
+  if systemd_available?
+    run_quiet_logged("sudo", "systemctl", "daemon-reload")
+    run_quiet_logged("sudo", "systemctl", "restart", "systemd-zram-setup@zram0.service")
+  end
+  true
+end
+
+def kernel_at_least_5_8?
+  rel = Etc.uname[:release].to_s
+  match = rel.match(/\A(\d+)\.(\d+)/)
+  return false unless match
+
+  major = match[1].to_i
+  minor = match[2].to_i
+  (major > 5) || (major == 5 && minor >= 8)
+end
+
+def current_swappiness
+  raw = File.read("/proc/sys/vm/swappiness").strip rescue ""
+  raw.empty? ? nil : raw.to_i
+end
+
+def do_zram_and_swappiness(distro, pms)
+  ok = true
+  mem_bytes = total_system_ram_bytes
+  mem_gib = mem_bytes ? (mem_bytes.to_f / (1024**3)).round(1) : nil
+
+  installed = zram_installed?
+  active = zram_active_devices
+  configured = zram_configured?
+
+  say "  ZRAM status: installed=#{installed ? 'yes' : 'no'}, active_devices=#{active.length}, configured=#{configured ? 'yes' : 'no'}"
+  say "  Total system RAM: #{mem_gib} GiB" if mem_gib
+
+  unless installed
+    ans = ask_tty("ZRAM is not installed. Install zram now? [y/N]: ")&.strip&.downcase
+    if %w[y yes].include?(ans)
+      installed = install_zram_pkg(distro, pms)
+      ok = false unless installed
+      configured = zram_configured?
+    else
+      say "  Skipping zram installation."
+    end
+  end
+
+  if installed && !configured
+    ans = ask_tty("ZRAM is installed but not configured yet. Configure zram percentage of total RAM now? [y/N]: ")&.strip&.downcase
+    if %w[y yes].include?(ans)
+      pct_raw = ask_tty("Enter zram size as percentage of total system RAM (e.g. 25, 50, 100): ")&.strip
+      pct = pct_raw.to_i
+      if pct_raw&.match?(/\A\d+\z/) && pct.between?(1, 200)
+        ok = false unless write_zram_generator_percent(pct)
+      else
+        warn_say "  Invalid percentage '#{pct_raw}'; skipping zram configuration."
+      end
+    end
+  elsif installed && configured
+    ans = ask_tty("ZRAM is already configured. Would you like to increase/set the zram size (% of total system RAM)? [y/N]: ")&.strip&.downcase
+    if %w[y yes].include?(ans)
+      pct_raw = ask_tty("Enter desired zram size in percent of total system RAM (1-200): ")&.strip
+      pct = pct_raw.to_i
+      if pct_raw&.match?(/\A\d+\z/) && pct.between?(1, 200)
+        if mem_bytes
+          target_mib = ((mem_bytes * (pct / 100.0)) / (1024**2)).round
+          say "  Target zram size at #{pct}% of RAM: ~#{target_mib} MiB"
+        end
+        ok = false unless write_zram_generator_percent(pct)
+      else
+        warn_say "  Invalid percentage '#{pct_raw}'; skipping zram size update."
+      end
+    end
+  end
+
+  cur_swap = current_swappiness
+  say "  Current vm.swappiness: #{cur_swap || 'unknown'} | Kernel: #{Etc.uname[:release]}"
+  swap_ans = ask_tty("Would you like to adjust vm.swappiness? [y/N]: ")&.strip&.downcase
+  if %w[y yes].include?(swap_ans)
+    k58_ok = kernel_at_least_5_8?
+    max_swap = k58_ok ? 200 : 100
+    prompt_hint = if k58_ok
+                    "Enter swappiness percentage (0-200; >100 supported on kernel 5.8+): "
+                  else
+                    "Enter swappiness percentage (0-100; >100 requires kernel 5.8+): "
+                  end
+    val_raw = ask_tty(prompt_hint)&.strip
+    val = val_raw.to_i
+    if val_raw.nil? || !val_raw.match?(/\A\d+\z/) || val < 0
+      warn_say "  Invalid swappiness value '#{val_raw}'; skipping."
+    elsif val > 100 && !k58_ok
+      warn_say "  Swappiness above 100% (#{val}) requires Linux kernel 5.8 or newer (current: #{Etc.uname[:release]}). Skipping."
+      log_line("Refused swappiness=#{val} on kernel < 5.8 (#{Etc.uname[:release]})")
+    elsif val > max_swap
+      warn_say "  Swappiness value #{val} exceeds maximum #{max_swap}. Skipping."
+    else
+      sysctl_conf = "/etc/sysctl.d/99-swappiness.conf"
+      ok = false unless write_root_file(sysctl_conf, "vm.swappiness = #{val}\n") &&
+                        run_quiet_logged("sudo", "sysctl", "-w", "vm.swappiness=#{val}")
+      say "  Set vm.swappiness to #{val}%." if ok
+    end
+  end
+
+  ok
+end
+
+def do_install_homebrew(distro, pms)
+  if brew_installed?(pms)
+    pms[:brew] = true
+    say "  Homebrew is already installed."
+    return true
+  end
+
+  if Process.euid.zero?
+    warn_say "  Homebrew cannot be installed as root; run as a non-root user."
+    return false
+  end
+
+  deps_ok = case distro
+            when "debian"
+              pms[:apt] && run_retry(2, 5, "sudo", "apt-get", "install", "-y", "build-essential", "procps", "curl", "file", "git")
+            when "arch"
+              pms[:pacman] && run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", "base-devel", "procps-ng", "curl", "file", "git")
+            when "fedora"
+              pms[:dnf] &&
+                run_retry(2, 5, "sudo", "dnf", "group", "install", "-y", "development-tools") &&
+                run_retry(2, 5, "sudo", "dnf", "install", "-y", "procps-ng", "curl", "file")
+            else
+              true
+            end
+
+  return false unless deps_ok
+
+  need_cmd("curl", distro, pms)
+  unless which("curl") && which("bash")
+    warn_say "  Both curl and bash are required to install Homebrew."
+    return false
+  end
+
+  installer_url = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
+  cmd = "NONINTERACTIVE=1 /bin/bash -c \"$(curl -fsSL #{installer_url.shellescape})\""
+  if run_retry(2, 5, cmd, interactive: true)
+    linuxbrew_bin = "/home/linuxbrew/.linuxbrew/bin"
+    if File.executable?(File.join(linuxbrew_bin, "brew"))
+      ENV["PATH"] = "#{linuxbrew_bin}:#{ENV.fetch('PATH', '')}"
+      say "  Add `eval \"$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)\"` to your shell profile if not already present."
+    end
+    pms[:brew] = brew_installed?(pms)
+    true
+  else
+    false
+  end
+end
+
+def do_install_flatpak(distro, pms)
+  if flatpak_installed?(pms)
+    pms[:flatpak] = true
+    say "  Flatpak is already installed."
+    return true
+  end
+
+  pkgs = FLATPAK_PKGS[distro]
+  unless pkgs
+    warn_say "  No Flatpak package mapping configured for distro '#{distro}'."
+    return false
+  end
+
+  installed = case distro
+              when "debian"
+                pms[:apt] && run_retry(2, 5, "sudo", "apt-get", "install", "-y", *pkgs)
+              when "arch"
+                pms[:pacman] && run_retry(2, 5, "sudo", "pacman", "-S", "--noconfirm", "--needed", *pkgs)
+              when "fedora"
+                pms[:dnf] && run_retry(2, 5, "sudo", "dnf", "install", "-y", *pkgs)
+              else
+                false
+              end
+
+  unless installed
+    warn_say "  Failed to install Flatpak packages (#{pkgs.join(', ')}) on '#{distro}'."
+    return false
+  end
+
+  pms[:flatpak] = flatpak_installed?(pms)
+  true
+end
+
+def do_setup_flathub(pms)
+  unless flatpak_installed?(pms)
+    warn_say "  Flatpak is not installed; skipping Flathub setup."
+    return false
+  end
+
+  pms[:flatpak] = true
+  run_retry(2, 3, "flatpak", "remote-add", "--if-not-exists", "flathub", "https://dl.flathub.org/repo/flathub.flatpakrepo")
+end
+
+def do_pkg_updates(distro, pms, is_mint = false)
+  case distro
+  when "debian"
+    return false unless pms[:apt]
+
+    stop_apt_procs(distro, pms)
+    locks = %w[
+      /var/lib/dpkg/lock-frontend
+      /var/lib/dpkg/lock
+      /var/cache/apt/archives/lock
+      /var/lib/apt/lists/lock
+    ]
+    if need_cmd("fuser", distro, pms)
+      locks.each do |lf|
+        run_quiet_logged("sudo", "rm", "-f", lf) if File.exist?(lf) && !run_quiet_logged("sudo", "fuser", lf)
+      end
+    else
+      locks.each { |lf| run_quiet_logged("sudo", "rm", "-f", lf) if File.exist?(lf) }
+    end
+
+    if is_mint
+      say "  Linux Mint detected at startup; unblocking and installing snapd during package maintenance..."
+      install_linux_mint_snapd(pms)
+    end
+
+    run_quiet_logged("sudo", "dpkg", "--configure", "-a") if pms[:dpkg]
+    return false unless run_retry(3, 5, "sudo", "apt-get", "update")
+    return false unless run_retry(2, 5, "sudo", "apt-get", "-f", "install", "-y")
+
+    say "  Running interactive apt-get dist-upgrade so package removals are visible..."
+    upgraded = run_interactive_logged("sudo", "apt-get", "dist-upgrade", "--autoremove", "--purge") ||
+               run_interactive_logged("sudo", "apt-get", "upgrade", "--autoremove", "--purge")
+    run_quiet_logged("sudo", "dpkg", "--configure", "-a") if pms[:dpkg]
+    upgraded
+  when "arch"
+    pacman_ok = true
+    if pms[:pacman]
+      run_quiet_logged("sudo", "rm", "-f", "/var/lib/pacman/db.lck") if File.exist?("/var/lib/pacman/db.lck")
+      pacman_ok = run_retry(3, 5, "sudo", "pacman", "-Syu", "--noconfirm")
+      return false unless pacman_ok
+    end
+    aur_ok = update_aur(pms)
+    pacman_ok && aur_ok
+  when "fedora"
+    return false unless pms[:dnf]
+
+    run_retry(3, 5, "sudo", "dnf", "upgrade", "-y", "--refresh") &&
+      run_quiet_logged("sudo", "dnf", "autoremove", "-y")
+  else
+    say "  Skipping native updates for '#{distro}'."
+    true
+  end
+end
+
+def do_remove_orphans(distro, pms)
+  case distro
+  when "arch"
+    return false unless pms[:pacman]
+
+    out, st = Open3.capture2("pacman", "-Qtdq", err: File::NULL)
+    orphans = st.success? ? out.split : []
+    if orphans.empty?
+      say "  No orphan packages found."
+      return true
+    end
+    run_quiet_logged("sudo", "pacman", "-Rns", "--noconfirm", *orphans)
+  when "debian"
+    return false unless pms[:apt]
+
+    run_quiet_logged("sudo", "apt-get", "autoremove", "-y", "--purge")
+  when "fedora"
+    return false unless pms[:dnf]
+
+    run_quiet_logged("sudo", "dnf", "autoremove", "-y")
+  else
+    say "  Orphan package removal not applicable for '#{distro}'."
+    true
+  end
+end
+
+def do_brew_updates(pms)
+  unless brew_installed?(pms)
+    say "  Homebrew not installed."
+    return true
+  end
+  if Process.euid.zero?
+    say "  Running as root; skipping Homebrew."
+    return true
+  end
+
+  pms[:brew] = true
+  run_retry(2, 5, "brew", "update") &&
+    run_retry(2, 5, "brew", "upgrade") &&
+    run_quiet_logged("brew", "autoremove")
+end
+
+def do_flatpak(pms)
+  unless flatpak_installed?(pms)
+    say "  Flatpak not installed."
+    return true
+  end
+
+  pms[:flatpak] = true
+  run_retry(2, 5, "flatpak", "update", "-y", "--noninteractive") &&
+    run_quiet_logged("flatpak", "repair", "--user") &&
+    (run_quiet_logged("flatpak", "uninstall", "--unused", "-y", "--force-remove", "--noninteractive") ||
+     run_quiet_logged("flatpak", "uninstall", "--unused", "-y", "--noninteractive"))
+end
+
+def do_snap(distro, pms, os_rel = {})
+  unless ensure_snap_installed(distro, pms, os_rel)
+    say "  Snap not installed; skipping snap refresh."
+    return true
+  end
+
+  ok = run_retry(2, 5, "sudo", "snap", "refresh")
+  out, st = Open3.capture2("snap", "list", "--all", err: File::NULL)
+  if st.success?
+    out.lines.each do |line|
+      next unless line.include?("disabled")
+
+      name, _, rev = line.split
+      run_quiet_logged("sudo", "snap", "remove", name, "--revision=#{rev}") if name && rev
+    end
+  end
+  ok
+end
+
+def do_git_repos_update
+  unless which("git")
+    say "  Git not installed; skipping ~/build repositories."
+    return true
+  end
+
+  build_dir = File.expand_path("~/build")
+  unless File.directory?(build_dir)
+    say "  Directory #{build_dir} does not exist; skipping."
+    return true
+  end
+
+  dirs = Dir.children(build_dir)
+            .map { |name| [name, File.join(build_dir, name)] }
+            .select { |_, path| File.directory?(path) }
+            .sort_by { |name, _| name }
+
+  if dirs.empty?
+    say "  No subdirectories found in #{build_dir}."
+    return true
+  end
+
+  all_ok = true
+  dirs.each do |name, path|
+    unless File.exist?(File.join(path, ".git")) ||
+           run_quiet_logged("git", "-C", path, "rev-parse", "--is-inside-work-tree")
+      say "  === #{name} (not a git repo, skipping) ==="
+      next
+    end
+
+    say "  === #{name} ==="
+    all_ok = false unless run_retry(2, 3, "git", "pull", chdir: path)
+  end
+  all_ok
+end
+
+def do_cache_cleanup(distro, pms)
+  ok = case distro
+       when "debian"
+         apt_ok = if pms[:apt]
+                    run_quiet_logged("sudo", "apt-get", "autoclean", "-y") &&
+                      run_quiet_logged("sudo", "apt-get", "clean")
+                  else
+                    true
+                  end
+         dpkg_ok = if pms[:dpkg]
+                     out, st = Open3.capture2("dpkg", "-l", err: File::NULL)
+                     rc = st.success? ? out.lines.select { |l| l.start_with?("rc") }.filter_map { |l| l.split[1] } : []
+                     rc.empty? ? true : run_quiet_logged("sudo", "dpkg", "--purge", *rc)
+                   else
+                     true
+                   end
+         apt_ok && dpkg_ok
+       when "arch"
+         if pms[:pacman]
+           if need_cmd("paccache", distro, pms)
+             run_quiet_logged("sudo", "paccache", "-rk2")
+           else
+             run_quiet_logged("sudo", "pacman", "-Sc", "--noconfirm")
+           end
+         else
+           true
+         end
+       when "fedora"
+         pms[:dnf] ? run_quiet_logged("sudo", "dnf", "clean", "all") : true
+       else
+         say "  Skipping native cache cleanup for '#{distro}'."
+         true
+       end
+
+  if brew_installed?(pms) && !Process.euid.zero?
+    ok = false unless run_quiet_logged("brew", "cleanup", "--prune=all")
+  end
+  ok
+end
+
+def do_ldconfig
+  if which("ldconfig")
+    run_quiet_logged("sudo", "ldconfig")
+  else
+    say "  ldconfig not found; skipping."
+    true
+  end
+end
+
+# Uses persistent stamp tracking instead of atime
+def do_initramfs
+  if which("update-initramfs")
+    if stamp_stale?("initramfs")
+      ok = run_quiet_logged("sudo", "update-initramfs", "-u", "-k", "all") ||
+           run_quiet_logged("sudo", "update-initramfs", "-u")
+      record_stamp!("initramfs") if ok
+      ok
+    else
+      say "  update-initramfs run within 24h; skipping."
+      true
+    end
+  elsif which("dracut")
+    if stamp_stale?("initramfs")
+      ok = run_quiet_logged("sudo", "dracut", "--force", "--regenerate-all")
+      record_stamp!("initramfs") if ok
+      ok
+    else
+      say "  dracut run within 24h; skipping."
+      true
+    end
+  elsif which("mkinitcpio")
+    if stamp_stale?("initramfs")
+      ok = run_quiet_logged("sudo", "mkinitcpio", "-P")
+      record_stamp!("initramfs") if ok
+      ok
+    else
+      say "  mkinitcpio run within 24h; skipping."
+      true
+    end
+  else
+    say "  No initramfs tool found; skipping."
+    true
+  end
+end
+
+def do_kernel_modules(distro, pms)
+  install_headers(distro, pms)
+end
+
+def do_vbox_setup(distro, pms, os_rel)
+  install_ok, installed_now = maybe_install_vbox(distro, pms, os_rel)
+  return false unless install_ok || vbox_present?(distro, pms)
+
+  unless vbox_present?(distro, pms)
+    say "  VirtualBox not installed; skipping module setup."
+    return true
+  end
+
+  if distro == "arch"
+    return false unless install_arch_vbox_dkms_deps(pms)
+  elsif distro == "fedora"
+    return false unless install_fedora_vbox_kernel_pkgs(pms)
+  end
+
+  unless has_headers?(distro, pms) || install_headers(distro, pms)
+    warn_say "  VirtualBox depends on kernel modules/headers, which are unavailable; skipping vboxconfig."
+    return false
+  end
+
+  group_ok = add_user_to_vboxusers
+  cfg_ok = run_vboxconfig_cmd(force: installed_now)
+  mod_ok = load_vboxdrv_module
+
+  group_ok && cfg_ok && mod_ok
+end
+
+def do_bootloader
+  backup_config_file("/etc/default/grub")
+  backup_config_file("/boot/grub/grub.cfg")
+  if which("update-grub")
+    run_quiet_logged("sudo", "update-grub")
+  elsif which("grub-mkconfig") && File.directory?("/boot/grub")
+    run_quiet_logged("sudo", "grub-mkconfig", "-o", "/boot/grub/grub.cfg")
+  elsif which("grub2-mkconfig")
+    cfg = File.directory?("/boot/grub2") ? "/boot/grub2/grub.cfg" : "/boot/efi/EFI/fedora/grub.cfg"
+    run_quiet_logged("sudo", "grub2-mkconfig", "-o", cfg)
+  else
+    say "  No supported bootloader generator found; skipping."
+    true
+  end
+end
+
+def do_logs(distro, pms)
+  ok = true
+  if need_cmd("logrotate", distro, pms) && File.exist?("/etc/logrotate.conf")
+    backup_config_file("/etc/logrotate.conf")
+    ok = false unless run_quiet_logged("sudo", "logrotate", "-f", "/etc/logrotate.conf")
+  end
+
+  if which("journalctl")
+    ok = false unless run_quiet_logged("sudo", "journalctl", "--rotate") &&
+                      run_quiet_logged("sudo", "journalctl", "--vacuum-size=1M")
+  end
+  ok
+end
+
+def do_thumbnail_cleanup
+  home = ENV["HOME"].to_s
+  if home.empty?
+    say "  HOME not set; skipping thumbnail cleanup."
+    return true
+  end
+
+  thumbs = File.join(home, ".cache", "thumbnails")
+  unless File.directory?(thumbs)
+    say "  Thumbnail cache not found; skipping."
+    return true
+  end
+
+  Dir.glob(File.join(thumbs, "*"), File::FNM_DOTMATCH).each do |entry|
+    next if %w[. ..].include?(File.basename(entry))
+
+    FileUtils.rm_rf(entry)
+  end
+  true
+rescue StandardError => e
+  log_line("Thumbnail cleanup error: #{e.message}")
+  false
+end
+
+def do_bash_history_sort
+  home = ENV["HOME"].to_s
+  if home.empty?
+    say "  HOME not set; skipping bash history sort."
+    return true
+  end
+
+  hist = File.join(home, ".bash_history")
+  unless File.exist?(hist)
+    say "  ~/.bash_history not found; skipping."
+    return true
+  end
+
+  unless which("sort")
+    warn_say "  sort command not found; skipping bash history sort."
+    return false
+  end
+
+  backup_config_file(hist)
+  Tempfile.create("bash_history") do |tf|
+    run_quiet_logged("sort", "-u", "-o", tf.path, hist) && FileUtils.mv(tf.path, hist)
+  end
+end
+
+def do_filesystem_trim(distro, pms)
+  if need_cmd("fstrim", distro, pms)
+    run_quiet_logged("sudo", "fstrim", "-av") || run_quiet_logged("sudo", "fstrim", "/")
+  else
+    say "  fstrim not available; skipping."
+    true
+  end
+end
+
+def do_drop_caches
+  drop_path = "/proc/sys/vm/drop_caches"
+  unless File.exist?(drop_path)
+    say "  #{drop_path} not found; skipping."
+    return true
+  end
+
+  run_quiet_logged("sync") && run_quiet_logged("sudo", "sh", "-c", "echo 3 > #{drop_path.shellescape}")
+end
+
+# mix category headers and steps into one flat list for scrolling
+def build_menu_rows(steps)
+  rows = []
+  current_cat = nil
+  steps.each_with_index do |st, idx|
+    if st[:category] != current_cat
+      current_cat = st[:category]
+      rows << { type: :header, label: current_cat, step_index: nil }
+    end
+    rows << { type: :step, label: st[:title], step_index: idx }
+  end
+  rows
+end
+
+def select_steps_curses(steps)
+  selected = steps.map { |st| st[:default_selected] == true }
+  rows = build_menu_rows(steps)
+  row_cursor = rows.index { |r| r[:type] == :step } || 0
+  scroll_offset = 0
+  confirmed = false
+
+  Curses.init_screen
+  Curses.start_color if Curses.has_colors?
+  Curses.init_pair(1, Curses::COLOR_BLACK, Curses::COLOR_CYAN) if Curses.has_colors?
+  Curses.init_pair(2, Curses::COLOR_GREEN, Curses::COLOR_BLACK) if Curses.has_colors?
+  Curses.init_pair(3, Curses::COLOR_YELLOW, Curses::COLOR_BLACK) if Curses.has_colors?
+  Curses.cbreak
+  Curses.noecho
+  Curses.curs_set(0)
+
+  win = Curses::Window.new(0, 0, 0, 0)
+  win.keypad(true)
+
+  loop do
+    win.clear
+    max_y = win.maxy
+    max_x = win.maxx
+    list_start_y = 4
+    visible_rows = [max_y - list_start_y - 3, 1].max
+
+    if row_cursor < scroll_offset
+      scroll_offset = row_cursor
+    elsif row_cursor >= scroll_offset + visible_rows
+      scroll_offset = row_cursor - visible_rows + 1
+    end
+    max_scroll = [rows.length - visible_rows, 0].max
+    scroll_offset = scroll_offset.clamp(0, max_scroll)
+
+    win.attron(Curses::A_BOLD)
+    win.setpos(1, 2)
+    win.addstr("System Maintenance Selection (Categories A / B / C)")
+    win.attroff(Curses::A_BOLD)
+
+    win.setpos(2, 2)
+    win.addstr("j/k: move | Space: toggle | a: all | r: routine default | n: none | Enter: run | q: quit")
+
+    visible_slice = rows[scroll_offset, visible_rows] || []
+    visible_slice.each_with_index do |r, offset_idx|
+      r_idx = scroll_offset + offset_idx
+      y = list_start_y + offset_idx
+      width = [max_x - 4, 24].max
+      is_cur = (r_idx == row_cursor)
+
+      win.setpos(y, 2)
+      if r[:type] == :header
+        hdr_text = "--- #{r[:label]} ---".ljust(width)[0, width]
+        win.attron(Curses::A_BOLD)
+        win.attron(Curses::color_pair(3)) if Curses.has_colors?
+        win.addstr(hdr_text)
+        win.attroff(Curses::color_pair(3)) if Curses.has_colors?
+        win.attroff(Curses::A_BOLD)
+      else
+        s_idx = r[:step_index]
+        mark = selected[s_idx] ? "[*]" : "[ ]"
+        line = "  #{mark} #{r[:label]}".ljust(width)[0, width]
+
+        if is_cur && Curses.has_colors?
+          win.attron(Curses::color_pair(1) | Curses::A_BOLD)
+          win.addstr(line)
+          win.attroff(Curses::color_pair(1) | Curses::A_BOLD)
+        else
+          win.attron(Curses::color_pair(2)) if selected[s_idx] && Curses.has_colors?
+          win.addstr(line)
+          win.attroff(Curses::color_pair(2)) if selected[s_idx] && Curses.has_colors?
+        end
+      end
+    end
+
+    chosen_count = selected.count(true)
+    status_y = [list_start_y + visible_slice.length + 1, max_y - 2].min
+    range_hint = if rows.length > visible_rows
+                   " (row #{scroll_offset + 1}-#{[scroll_offset + visible_slice.length, rows.length].min}/#{rows.length})"
+                 else
+                   ""
+                 end
+    win.setpos(status_y, 2)
+    win.addstr("Selected: #{chosen_count}/#{steps.length}#{range_hint}  |  Log dir: #{File.basename(LOGS_DIR)}")
+
+    win.refresh
+    ch = win.getch
+
+    case ch
+    when Curses::KEY_UP, "k", "K"
+      row_cursor = (row_cursor - 1) % rows.length
+      row_cursor = (row_cursor - 1) % rows.length if rows[row_cursor][:type] == :header
+    when Curses::KEY_DOWN, "j", "J"
+      row_cursor = (row_cursor + 1) % rows.length
+      row_cursor = (row_cursor + 1) % rows.length if rows[row_cursor][:type] == :header
+    when " "
+      if rows[row_cursor][:type] == :step
+        s_idx = rows[row_cursor][:step_index]
+        selected[s_idx] = !selected[s_idx]
+      end
+    when "a", "A"
+      selected.fill(true)
+    when "r", "R"
+      steps.each_with_index { |st, i| selected[i] = (st[:default_selected] == true) }
+    when "n", "N"
+      selected.fill(false)
+    when 10, 13, Curses::KEY_ENTER
+      confirmed = true
+      break
+    when "q", "Q", 27
+      confirmed = false
+      break
+    end
+  end
+
+  confirmed ? steps.each_with_index.filter_map { |st, i| { step: st, index: i } if selected[i] } : nil
+ensure
+  Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def select_steps_fallback(steps)
+  unless File.readable?("/dev/tty")
+    warn_say "No TTY available; running default routine steps."
+    return steps.each_with_index.filter_map { |st, i| { step: st, index: i } if st[:default_selected] }
+  end
+
+  say "Curses gem not found; enter step numbers (e.g. 1,2,5), 'default', 'all', or 'q' to cancel:"
+  current_cat = nil
+  steps.each_with_index do |st, idx|
+    if st[:category] != current_cat
+      current_cat = st[:category]
+      say "\n#{current_cat}:"
+    end
+    def_tag = st[:default_selected] ? " [default]" : ""
+    say "  #{idx + 1}. #{st[:title]}#{def_tag}"
+  end
+
+  loop do
+    input = ask_tty("Steps [default/all/1,2,.../q]: ")&.strip&.downcase
+    case input
+    when nil, "q", "quit", "c", "cancel"
+      return nil
+    when "", "d", "default", "r", "routine"
+      return steps.each_with_index.filter_map { |st, i| { step: st, index: i } if st[:default_selected] }
+    when "a", "all"
+      return steps.each_with_index.map { |st, i| { step: st, index: i } }
+    else
+      nums = input.split(",").map(&:strip).reject(&:empty?)
+      if !nums.empty? && nums.all? { |n| n.match?(/\A\d+\z/) && n.to_i.between?(1, steps.length) }
+        idxs = nums.map { |n| n.to_i - 1 }.uniq.sort
+        return idxs.map { |i| { step: steps[i], index: i } }
+      end
+      say "Enter comma-separated step numbers (1-#{steps.length}), 'default', 'all', or 'q'."
+    end
+  end
+end
+
+def select_steps(steps, routine_cat)
+  if CLI_OPTS[:auto_section_a]
+    say "Flag -u passed; running all #{routine_cat} steps automatically."
+    return steps.each_with_index.filter_map { |st, i| { step: st, index: i } if st[:category] == routine_cat }
+  end
+
+  if HAS_CURSES && File.readable?("/dev/tty")
+    select_steps_curses(steps)
+  else
+    select_steps_fallback(steps)
+  end
+end
+
+def run_single_step(entry, results)
+  st = entry[:step]
+  idx = entry[:index]
+  log_path = step_log_path(st[:title])
+
+  say "\n==> [#{st[:category]}] #{st[:title]} (log: #{File.basename(log_path)})"
+  log_line("=== STEP START: #{st[:title]} (#{st[:category]}) ===", log_path)
+
+  ok = begin
+    prev_log = Thread.current[:step_log_file]
+    Thread.current[:step_log_file] = log_path
+    begin
+      !!st[:fn].call
+    ensure
+      Thread.current[:step_log_file] = prev_log
+    end
+  rescue StandardError => e
+    log_line("STEP EXCEPTION (#{st[:title]}): #{e.class}: #{e.message}", log_path)
+    warn_say "  Error in '#{st[:title]}': #{e.message}"
+    false
+  end
+
+  results[idx] = ok
+  log_line("=== STEP END: #{st[:title]} -> #{ok ? 'SUCCESS' : 'FAILED'} ===", log_path)
+  log_line("Step '#{st[:title]}' -> #{ok ? 'SUCCESS' : 'FAILED'} (log: #{File.basename(log_path)})", MAIN_LOG_FILE)
+  ok
+end
+
+def run_concurrent_group(entries, results)
+  say "\n==> Running #{entries.map { |e| e[:step][:title] }.join(', ')} concurrently..."
+  threads = entries.map do |entry|
+    Thread.new(entry) { |item| run_single_step(item, results) }
+  end
+  threads.each(&:join)
+end
+
+arch = Etc.uname[:machine] || RbConfig::CONFIG["host_cpu"] || "unknown"
+abort "Unsupported arch '#{arch}' (x86_64 only)." unless arch == "x86_64"
+
+os_rel = read_os_release
+distro = detect_distro(os_rel)
+is_mint = linux_mint?(os_rel)
+log_line("Startup OS detection: rev=#{SCRIPT_REVISION}, distro=#{distro}, is_mint=#{is_mint}, systemd=#{systemd_available?}, ID=#{os_rel['ID']}, VERSION_ID=#{os_rel['VERSION_ID']}", MAIN_LOG_FILE)
+pms = {
+  apt: which("apt-get"),
+  dpkg: which("dpkg"),
+  pacman: which("pacman"),
+  yay: which("yay"),
+  paru: which("paru"),
+  dnf: which("dnf"),
+  brew: which("brew"),
+  flatpak: which("flatpak"),
+  snap: which("snap")
+}
+
+cat_a = "Category A — Routine maintenance"
+cat_b = "Category B — System administration"
+cat_c = "Category C — Advanced diagnostics"
+
+threaded_update_titles = ["Flatpak updates", "Snap updates", "Homebrew updates"].freeze
+
+all_steps = [
+  # routine stuff
+  { category: cat_a, default_selected: true, title: "Native package updates", fn: -> { do_pkg_updates(distro, pms, is_mint) } },
+  { category: cat_a, default_selected: true, title: "Flatpak updates", fn: -> { do_flatpak(pms) } },
+  { category: cat_a, default_selected: true, title: "Snap updates", fn: -> { do_snap(distro, pms, os_rel) } },
+  { category: cat_a, default_selected: true, title: "Homebrew updates", fn: -> { do_brew_updates(pms) } },
+  { category: cat_a, default_selected: true, title: "Package cache cleanup", fn: -> { do_cache_cleanup(distro, pms) } },
+  { category: cat_a, default_selected: true, title: "Filesystem trim", fn: -> { do_filesystem_trim(distro, pms) } },
+  { category: cat_a, default_selected: true, title: "Git repositories in ~/build", fn: -> { do_git_repos_update } },
+  { category: cat_a, default_selected: true, title: "Thumbnail cleanup", fn: -> { do_thumbnail_cleanup } },
+  { category: cat_a, default_selected: true, title: "Bash history alphabetical sort", fn: -> { do_bash_history_sort } },
+
+  # admin / setup tasks
+  { category: cat_b, default_selected: false, title: "Kernel headers", fn: -> { do_kernel_modules(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "NVIDIA driver setup", fn: -> { do_hybrid_nvidia_setup(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "ZRAM & swappiness setup", fn: -> { do_zram_and_swappiness(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "VirtualBox modules", fn: -> { do_vbox_setup(distro, pms, os_rel) } },
+  { category: cat_b, default_selected: false, title: "Bootloader regeneration", fn: -> { do_bootloader } },
+  { category: cat_b, default_selected: false, title: "Install Homebrew", fn: -> { do_install_homebrew(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "Install Flatpak", fn: -> { do_install_flatpak(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "Setup Flathub", fn: -> { do_setup_flathub(pms) } },
+  { category: cat_b, default_selected: false, title: "Enable RPM Fusion (Fedora)", fn: -> { do_enable_rpmfusion(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "Build git, yay & deps (Arch)", fn: -> { do_build_yay_arch(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "Common utilities", fn: -> { do_common_utilities(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "Orphan package removal", fn: -> { do_remove_orphans(distro, pms) } },
+  { category: cat_b, default_selected: false, title: "ldconfig", fn: -> { do_ldconfig } },
+  { category: cat_b, default_selected: false, title: "initramfs", fn: -> { do_initramfs } },
+
+  # heavier / diagnostic actions
+  { category: cat_c, default_selected: false, title: "Drop caches (3)", fn: -> { do_drop_caches } },
+  { category: cat_c, default_selected: false, title: "Aggressive log cleanup", fn: -> { do_logs(distro, pms) } }
+]
+
+chosen_entries = select_steps(all_steps, cat_a)
+if chosen_entries.nil?
+  say "Cancelled before making any changes."
+  exit 0
+end
+
+# track pass/fail per step index for the final summary
+results = Array.new(all_steps.length, nil)
+
+say "Rev: #{SCRIPT_REVISION} | Arch: #{arch} | Distro: #{distro} | Mint: #{is_mint ? 'yes' : 'no'} | Init: #{systemd_available? ? 'systemd' : 'cron/fallback'} | Session: #{wayland_session? ? 'Wayland' : 'X11/TTY'}"
+say "PMs: #{pms.select { |_, v| v }.keys.join(', ')}"
+say "Backups dir: #{BACKUP_DIR}"
+say "Logs dir: #{LOGS_DIR} (run log: #{File.basename(MAIN_LOG_FILE)})"
+
+# batch flatpak, snap, and brew together when selected while keeping pacman/yay and apt sequential
+pending_threaded = []
+flush_threaded = lambda do
+  return if pending_threaded.empty?
+
+  if pending_threaded.length == 1
+    run_single_step(pending_threaded.shift, results)
+  else
+    batch = pending_threaded.dup
+    pending_threaded.clear
+    run_concurrent_group(batch, results)
+  end
+end
+
+chosen_entries.each do |entry|
+  title = entry[:step][:title]
+  if threaded_update_titles.include?(title)
+    pending_threaded << entry
+  else
+    flush_threaded.call
+    run_single_step(entry, results)
+  end
+end
+flush_threaded.call
+
+say "\n================ Summary ================"
+all_steps.each_with_index do |st, idx|
+  status_mark = case results[idx]
+                when true  then "[✓]"
+                when false then "[✗]"
+                else            "[ ]"
+                end
+  say "#{status_mark} #{st[:title]} (#{st[:category]})"
+end
+say "========================================="
+say "Config backups saved in: #{BACKUP_DIR}"
+say "Per-step logs saved in: #{LOGS_DIR}"
