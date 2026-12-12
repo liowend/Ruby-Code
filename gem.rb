@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.13.48"
+SCRIPT_REVISION = "2026.12.13.49"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -1373,6 +1373,28 @@ ensure
   Curses.close_screen if HAS_CURSES && !Curses.closed?
 end
 
+# single-choice selector with plain TTY fallback when curses is unavailable
+def select_one_option(options, title:, hint: "j/k or Up/Down: move | Enter: select | q: cancel")
+  return nil if options.nil? || options.empty?
+
+  if HAS_CURSES && File.readable?("/dev/tty")
+    return select_one_curses(options, title: title, hint: hint)
+  end
+
+  return nil unless File.readable?("/dev/tty")
+
+  say "  #{title}:"
+  options.each_with_index do |opt, idx|
+    label_txt = opt.is_a?(Hash) ? opt[:label].to_s : opt.to_s
+    say "    #{idx + 1}. #{label_txt}"
+  end
+  raw = ask_tty("Choice [1-#{options.length}/q]: ")&.strip&.downcase
+  return nil if raw.nil? || %w[q quit c cancel].include?(raw)
+  return options[raw.to_i - 1] if raw.match?(/\A\d+\z/) && raw.to_i.between?(1, options.length)
+
+  nil
+end
+
 def confirm_curses(title:, yes_label: "Yes", no_label: "No")
   choice = if HAS_CURSES && File.readable?("/dev/tty")
              select_one_curses(
@@ -1666,11 +1688,16 @@ def discover_block_devices
   end
 
   entries = []
-  cols = "NAME,TYPE,FSTYPE,MOUNTPOINTS,SIZE,RM"
+  col_variants = [
+    "NAME,TYPE,FSTYPE,MOUNTPOINTS,SIZE,RM",
+    "NAME,TYPE,FSTYPE,MOUNTPOINT,SIZE,RM"
+  ]
 
   if which("lsblk")
-    json_out, json_st = Open3.capture2("lsblk", "-pJ", "-o", cols, err: File::NULL)
-    if json_st.success? && !json_out.to_s.strip.empty?
+    col_variants.each do |cols|
+      json_out, json_st = Open3.capture2("lsblk", "-pJ", "-o", cols, err: File::NULL)
+      next unless json_st.success? && !json_out.to_s.strip.empty?
+
       flatten_lsblk_json = lambda do |node|
         return unless node.is_a?(Hash)
 
@@ -1714,12 +1741,14 @@ def discover_block_devices
         Array(parsed["blockdevices"]).each { |bd| flatten_lsblk_json.call(bd) }
         return entries unless entries.empty?
       rescue JSON::ParserError
-        # fall back to pair output below
+        # try next column variant or pair output below
       end
     end
 
-    out, st = Open3.capture2("lsblk", "-pP", "-o", cols, err: File::NULL)
-    if st.success?
+    col_variants.each do |cols|
+      out, st = Open3.capture2("lsblk", "-pP", "-o", cols, err: File::NULL)
+      next unless st.success? && !out.to_s.strip.empty?
+
       out.lines.each do |line|
         m = line.match(/\ANAME="([^"]*)".*?\bTYPE="([^"]*)".*?(?:\bFSTYPE="([^"]*)")?.*?(?:\bMOUNTPOINTS?="([^"]*)")?.*?(?:\bSIZE="([^"]*)")?.*?(?:\bRM="([^"]*)")?/)
         next unless m
@@ -2215,7 +2244,8 @@ def do_free_space_erasure(_distro = "other", _pms = {})
   mode = if HAS_CURSES && File.readable?("/dev/tty")
            select_erasure_method_curses(ERASURE_MODES, ssd_warning: has_ssd)
          else
-           select_one_curses(ERASURE_MODES, title: "Select Free Space Erasure Method")
+           warn_say "  WARNING: Non-rotational/SSD volume selected - overwriting free space adds SSD write wear." if has_ssd
+           select_one_option(ERASURE_MODES, title: "Select Free Space Erasure Method")
          end
   if mode.nil?
     say "  Cancelled free space erasure."
@@ -2288,7 +2318,7 @@ def do_deleted_file_scan(distro = "other", pms = {})
   chosen = select_disk_targets(candidates, title: "Deleted File Free-Space Scan", hint: "Select filesystem volumes")
   return true if chosen.empty?
 
-  action_choice = select_one_curses(
+  action_choice = select_one_option(
     [
       { key: :save_only, label: "Scan & auto-save found deleted files list only" },
       { key: :delete,    label: "Scan, auto-save list, and delete/wipe found entries" },
@@ -2386,7 +2416,7 @@ end
 
 # pip updater (user / system / both) with auto-install of python/pip
 def prompt_pip_scope
-  choice = select_one_curses(
+  choice = select_one_option(
     [
       { key: :user,   label: "User-wide (--user)" },
       { key: :system, label: "System-wide" },
@@ -2455,9 +2485,11 @@ def do_pip_updates(distro, pms)
   end
 end
 
-# browser profile discovery & curses picker (firefox, chrome, chromium, brave, edge)
+# browser profile discovery & curses picker (firefox native/snap/flatpak, chrome, chromium, brave, edge)
 BROWSER_SPECS = [
   { name: "Firefox", cache_root: ->(h) { File.join(h, ".cache", "mozilla", "firefox") }, profile_root: ->(h) { File.join(h, ".mozilla", "firefox") } },
+  { name: "Firefox (Snap)", cache_root: ->(h) { File.join(h, "snap", "firefox", "common", ".cache", "mozilla", "firefox") }, profile_root: ->(h) { File.join(h, "snap", "firefox", "common", ".mozilla", "firefox") } },
+  { name: "Firefox (Flatpak)", cache_root: ->(h) { File.join(h, ".var", "app", "org.mozilla.firefox", "cache", "mozilla", "firefox") }, profile_root: ->(h) { File.join(h, ".var", "app", "org.mozilla.firefox", ".mozilla", "firefox") } },
   { name: "Google Chrome", cache_root: ->(h) { File.join(h, ".cache", "google-chrome") }, profile_root: ->(h) { File.join(h, ".config", "google-chrome") } },
   { name: "Chromium", cache_root: ->(h) { File.join(h, ".cache", "chromium") }, profile_root: ->(h) { File.join(h, ".config", "chromium") } },
   { name: "Brave", cache_root: ->(h) { File.join(h, ".cache", "BraveSoftware", "Brave-Browser") }, profile_root: ->(h) { File.join(h, ".config", "BraveSoftware", "Brave-Browser") } },
@@ -2466,6 +2498,7 @@ BROWSER_SPECS = [
 
 EXCLUDED_BROWSER_DIRS = [
   "Crash Reports",
+  "Pending Pings",
   "ShaderCache",
   "GrShaderCache",
   "System Profile",
@@ -2481,25 +2514,25 @@ def discover_browser_profiles(home)
     c_root = spec[:cache_root].call(home)
     next unless Dir.exist?(p_root)
 
+    is_firefox = spec[:name].start_with?("Firefox")
     candidates = Dir.children(p_root)
                     .map { |entry| [entry, File.join(p_root, entry)] }
                     .select do |entry, full_path|
                       next false unless File.directory?(full_path)
                       next false if EXCLUDED_BROWSER_DIRS.include?(entry) || entry.start_with?("MEI_")
 
-                      if spec[:name] == "Firefox"
-                        entry.include?(".") || File.exist?(File.join(full_path, "places.sqlite"))
+                      if is_firefox
+                        File.exist?(File.join(full_path, "places.sqlite")) ||
+                          File.exist?(File.join(full_path, "prefs.js")) ||
+                          File.exist?(File.join(full_path, "times.json"))
                       else
                         entry == "Default" || entry.start_with?("Profile ") || File.exist?(File.join(full_path, "History")) || File.exist?(File.join(full_path, "Preferences"))
                       end
                     end
 
     candidates.sort_by { |entry, _| entry }.each do |entry, full_path|
-      cache_dir = if Dir.exist?(c_root) && Dir.exist?(File.join(c_root, entry))
-                    File.join(c_root, entry)
-                  elsif Dir.exist?(c_root)
-                    c_root
-                  end
+      per_profile_cache = File.join(c_root, entry)
+      cache_dir = Dir.exist?(per_profile_cache) ? per_profile_cache : nil
 
       profiles << {
         browser: spec[:name],
@@ -2604,6 +2637,23 @@ def select_browser_profiles_curses(profiles)
   confirmed ? profiles.each_with_index.filter_map { |p, i| p if selected[i] } : nil
 ensure
   Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def select_browser_profiles(profiles)
+  return [] if profiles.empty?
+  return select_browser_profiles_curses(profiles) if HAS_CURSES && File.readable?("/dev/tty")
+  return [] unless File.readable?("/dev/tty")
+
+  say "  Select Browser Profiles (Close browsers first):"
+  profiles.each_with_index { |p, i| say "    #{i + 1}. [#{p[:browser]}] #{p[:profile_name]}" }
+  raw = ask_tty("Profile numbers (e.g. 1,2), 'all', or 'q' to cancel: ")&.strip&.downcase
+  return nil if raw.nil? || %w[q quit c cancel].include?(raw)
+  return profiles if %w[a all].include?(raw)
+
+  nums = raw.split(",").map(&:strip).reject(&:empty?)
+  return [] if nums.empty? || !nums.all? { |n| n.match?(/\A\d+\z/) && n.to_i.between?(1, profiles.length) }
+
+  nums.map { |n| profiles[n.to_i - 1] }.uniq
 end
 
 # startup audit curses menu
@@ -2723,6 +2773,25 @@ def select_startup_to_disable_curses(entries)
   confirmed ? entries.each_with_index.filter_map { |e, i| e if selected[i] } : nil
 ensure
   Curses.close_screen if HAS_CURSES && !Curses.closed?
+end
+
+def select_startup_to_disable(entries)
+  return [] if entries.empty?
+  return select_startup_to_disable_curses(entries) if HAS_CURSES && File.readable?("/dev/tty")
+  return [] unless File.readable?("/dev/tty")
+
+  say "  Startup Audit - Select items to DISABLE:"
+  entries.each_with_index do |e, i|
+    st_tag = e[:currently_hidden] ? "(already disabled)" : "(#{e[:scope]})"
+    say "    #{i + 1}. #{e[:name]} #{st_tag} - #{e[:exec]}"
+  end
+  raw = ask_tty("Item numbers to disable (e.g. 1,3), or 'q' to cancel: ")&.strip&.downcase
+  return nil if raw.nil? || %w[q quit c cancel].include?(raw)
+
+  nums = raw.split(",").map(&:strip).reject(&:empty?)
+  return [] if nums.empty? || !nums.all? { |n| n.match?(/\A\d+\z/) && n.to_i.between?(1, entries.length) }
+
+  nums.map { |n| entries[n.to_i - 1] }.uniq
 end
 
 def disable_startup_entry(entry, home)
@@ -2942,17 +3011,37 @@ ensure
   Curses.close_screen if HAS_CURSES && !Curses.closed?
 end
 
+def select_bleachbit_items(items = BLEACHBIT_ITEMS)
+  return select_bleachbit_curses(items) if HAS_CURSES && File.readable?("/dev/tty")
+  return nil unless File.readable?("/dev/tty")
+
+  say "  BleachBit / CCleaner-Style Cleanup:"
+  items.each_with_index do |it, i|
+    tag = it[:default_selected] ? " [default]" : ""
+    say "    #{i + 1}. #{it[:label]}#{tag}"
+  end
+  raw = ask_tty("Items [default/all/1,2,.../q]: ")&.strip&.downcase
+  return nil if raw.nil? || %w[q quit c cancel].include?(raw)
+  return items.select { |it| it[:default_selected] }.map { |it| it[:id] } if %w["" d default].include?(raw) || raw.empty?
+  return items.map { |it| it[:id] } if %w[a all].include?(raw)
+
+  nums = raw.split(",").map(&:strip).reject(&:empty?)
+  return [] if nums.empty? || !nums.all? { |n| n.match?(/\A\d+\z/) && n.to_i.between?(1, items.length) }
+
+  nums.map { |n| items[n.to_i - 1][:id] }.uniq
+end
+
 def do_bleachbit_cleanup(distro = "other", pms = {})
   home = caller_home_dir.to_s
   return false if home.empty? || !Dir.exist?(home)
 
-  chosen_ids = select_bleachbit_curses(BLEACHBIT_ITEMS)
+  chosen_ids = select_bleachbit_items(BLEACHBIT_ITEMS)
   return true if chosen_ids.nil? || chosen_ids.empty?
 
   chosen_profiles = nil
   if chosen_ids.include?(:browser_cache) || chosen_ids.include?(:browser_sqlite_vacuum)
     all_profs = discover_browser_profiles(home)
-    chosen_profiles = all_profs.empty? ? [] : (select_browser_profiles_curses(all_profs) || [])
+    chosen_profiles = all_profs.empty? ? [] : (select_browser_profiles(all_profs) || [])
   end
 
   if chosen_ids.include?(:browser_sqlite_vacuum)
@@ -2990,7 +3079,7 @@ def do_bleachbit_cleanup(distro = "other", pms = {})
       end
     when :startup_apps_audit
       entries = discover_startup_entries(home)
-      to_disable = select_startup_to_disable_curses(entries)
+      to_disable = select_startup_to_disable(entries)
       (to_disable || []).each { |ent| all_ok = false unless disable_startup_entry(ent, home) }
     when :broken_desktop_shortcuts
       find_broken_desktop_shortcuts(home).each { |p| all_ok = false unless run_human_logged("rm", "-f", p) }
@@ -4860,23 +4949,8 @@ BASH_HISTORY_MODES = [
 ].freeze
 
 def select_bash_history_mode
-  if HAS_CURSES && File.readable?("/dev/tty")
-    choice = select_one_curses(BASH_HISTORY_MODES, title: "Select Bash History Sort Order")
-    return choice ? choice[:key] : nil
-  end
-
-  return :alphabetical unless File.readable?("/dev/tty")
-
-  say "  Select bash history sort order:"
-  say "    1. Alphabetical unique sort (sort -u)"
-  say "    2. Chronological order with deduplication"
-  raw = ask_tty("Choice [1/2/q]: ")&.strip&.downcase
-  case raw
-  when "1", "a", "alpha", "alphabetical" then :alphabetical
-  when "2", "c", "chrono", "chronological" then :chronological
-  when "q", "quit", "cancel" then nil
-  else :alphabetical
-  end
+  choice = select_one_option(BASH_HISTORY_MODES, title: "Select Bash History Sort Order")
+  choice ? choice[:key] : nil
 end
 
 # sort and deduplicate ~/.bash_history using curses choice (alphabetical vs chronological)
