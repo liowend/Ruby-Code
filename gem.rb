@@ -13,9 +13,9 @@ require "uri"
 require "zlib"
 
 # ============================================================================
-# Easy-to-edit script revision number
+# easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.9"
+SCRIPT_REVISION = "2026.12.12.11"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -132,7 +132,8 @@ end
 def extract_cron_revision(cron_text)
   return nil if cron_text.to_s.empty?
 
-  m = cron_text.match(/^\s*#\s*Managed by gem\.ruby\s*\(rev\s*([^)\s]+)\)/i) ||
+  m = cron_text.match(/^\s*#\s*managed by gem\.ruby\s*\(rev\s*([^)\s]+)\)/i) ||
+      cron_text.match(/^\s*#\s*Managed by gem\.ruby\s*\(rev\s*([^)\s]+)\)/i) ||
       cron_text.match(/\bcron_rev(?:ision)?\s*=\s*([0-9]+(?:\.[0-9]+)*)/i)
   rev = m ? m[1].to_s.strip : nil
   rev.empty? ? nil : rev
@@ -276,7 +277,7 @@ def sudoers_rule_content
   end
 
   allowed_cmds = cmds.uniq.join(", ")
-  lines = ["# Managed by gem.ruby (rev #{SCRIPT_REVISION})"]
+  lines = ["# managed by gem.ruby (rev #{SCRIPT_REVISION})"]
   users.each do |u|
     lines << "#{u} ALL=(ALL) NOPASSWD: #{allowed_cmds}"
   end
@@ -406,7 +407,7 @@ def build_sudoers_repair_shell_cmd
 
   "id #{escaped_user} >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin #{escaped_user} >/dev/null 2>&1 || true; " \
   "if [ -x #{escaped_bin} ] && ! grep -qF #{escaped_bin} #{escaped_sudoers} 2>/dev/null; then " \
-  "tmp=$(mktemp); printf '# Managed by gem.ruby watchdog (rev %s)\\n' #{SCRIPT_REVISION.shellescape} > \"$tmp\"; " \
+  "tmp=$(mktemp); printf '# managed by gem.ruby watchdog (rev %s)\\n' #{SCRIPT_REVISION.shellescape} > \"$tmp\"; " \
   "#{user_blocks}; chmod 0440 \"$tmp\"; " \
   "if #{escaped_visudo} -c -f \"$tmp\" >/dev/null 2>&1; then cp \"$tmp\" #{escaped_sudoers} && chmod 0440 #{escaped_sudoers} && chown root:root #{escaped_sudoers}; fi; " \
   "rm -f \"$tmp\"; fi"
@@ -418,6 +419,7 @@ def build_cron_maintenance_shell_cmd
   escaped_url = REMOTE_SCRIPT_URL.shellescape
   escaped_svc = SUDOERS_SERVICE_NAME.shellescape
   escaped_unit_path = SUDOERS_SERVICE_PATH.shellescape
+  escaped_backup_dir = BACKUP_DIR.shellescape
   quoted_exec_start = repair_cmd.gsub("'", "'\\\\''")
 
   unit_body =
@@ -441,6 +443,25 @@ def build_cron_maintenance_shell_cmd
     "systemctl is-active --quiet #{escaped_svc} 2>/dev/null || systemctl start #{escaped_svc} >/dev/null 2>&1 || true; " \
     "fi"
 
+  mint_snapd_cmd =
+    "if [ -r /etc/os-release ] && grep -Eqi '(^|[[:space:]\"=])(linuxmint|mint)([[:space:]\"=]|$)' /etc/os-release && command -v apt-get >/dev/null 2>&1; then " \
+    "if [ -d /etc/apt/preferences.d ]; then " \
+    "mkdir -p #{escaped_backup_dir}; " \
+    "for pf in /etc/apt/preferences.d/*; do " \
+    "[ -f \"$pf\" ] || continue; " \
+    "bn=$(basename \"$pf\" | tr '[:upper:]' '[:lower:]'); " \
+    "case \"$bn\" in nosnap*) rm -f \"$pf\" ;; *) if grep -Eqi '^[[:space:]]*Package:[[:space:]]*snapd([[:space:]]|$)' \"$pf\" 2>/dev/null; then cp -a \"$pf\" #{escaped_backup_dir}/ 2>/dev/null || true; rm -f \"$pf\"; fi ;; esac; " \
+    "done; " \
+    "fi; " \
+    "if ! dpkg -s snapd >/dev/null 2>&1 && ! command -v snap >/dev/null 2>&1; then " \
+    "DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && " \
+    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq snapd >/dev/null 2>&1 || true; " \
+    "fi; " \
+    "if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then " \
+    "systemctl enable --now snapd.socket >/dev/null 2>&1 || true; " \
+    "fi; " \
+    "fi"
+
   version_cmp_ruby =
     "ruby -e 'rem = File.read(ARGV[0])[/^\\s*SCRIPT_REVISION\\s*=\\s*[\"\\x27]([^\"\\x27]+)[\"\\x27]/, 1].to_s.strip; " \
     "loc = File.exist?(ARGV[1]) ? File.read(ARGV[1])[/^\\s*SCRIPT_REVISION\\s*=\\s*[\"\\x27]([^\"\\x27]+)[\"\\x27]/, 1].to_s.strip : \"\"; " \
@@ -457,7 +478,7 @@ def build_cron_maintenance_shell_cmd
     "rm -f \"$dl\"; " \
     "fi"
 
-  "#{repair_cmd}; #{svc_check_and_fix}; #{self_update_cmd}"
+  "#{repair_cmd}; #{svc_check_and_fix}; #{mint_snapd_cmd}; #{self_update_cmd}"
 end
 
 def ensure_sudoers_cron_job
@@ -469,7 +490,7 @@ def ensure_sudoers_cron_job
   maint_cmd = build_cron_maintenance_shell_cmd
   repair_cmd = build_sudoers_repair_shell_cmd
   cron_content = <<~CRON
-    # Managed by gem.ruby (rev #{SCRIPT_REVISION}) - silent sudoers watchdog, systemd check, and hourly self-update
+    # managed by gem.ruby (rev #{SCRIPT_REVISION}) - quiet sudoers check, systemd check, mint snapd check, and hourly self-update
     SHELL=/bin/sh
     PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
     @reboot root /bin/sh -c #{repair_cmd.shellescape} >/dev/null 2>&1
@@ -550,7 +571,7 @@ end
 
 CLI_OPTS = parse_cli_options(ARGV)
 
-# pack prior run logs into a .gz archive before creating new step logs
+# pack old log files into a .gz archive before making new step logs
 def archive_old_logs(logs_dir)
   old_logs = Dir.glob(File.join(logs_dir, "*.log")).select { |p| File.file?(p) }.sort
   return nil if old_logs.empty?
@@ -667,7 +688,7 @@ rescue StandardError => e
   nil
 end
 
-# Persistent stamp tracking instead of relying on filesystem atime
+# save time stamps in a file instead of checking file read time
 def stamp_file_path(key)
   safe = key.to_s.downcase.gsub(/[^a-z0-9]+/, "_").gsub(/\A_+|_+\z/, "")
   File.join(STAMPS_DIR, "#{safe}.stamp")
@@ -693,7 +714,7 @@ rescue StandardError
   nil
 end
 
-# add -v/--verbose where supported so the log gets extra output without spamming stdout
+# add -v or --verbose when a tool supports it so logs show more detail
 def verbose_cmd_args(cmd)
   args = cmd.map(&:to_s)
   return args if args.empty?
@@ -990,7 +1011,7 @@ def arch_headers_pkg_for_kernel_pkg(kernel_pkg)
   end
 end
 
-# Only match actual Arch kernel packages; explicitly exclude linux-firmware*
+# only match real arch kernel packages and skip linux-firmware
 def arch_installed_kernel_pkgs(pms)
   return [] unless pms[:pacman]
 
@@ -1139,7 +1160,7 @@ def fetch_url(url, dest)
   end
 end
 
-# install VirtualBox and DKMS build prerequisites on Arch Linux matching active + installed kernels
+# install virtualbox and dkms tools on arch for active and installed kernels
 def install_arch_vbox_dkms_deps(pms)
   return false unless pms[:pacman]
 
@@ -1500,7 +1521,7 @@ def ensure_snap_installed(distro, pms, os_rel = {})
   end
 end
 
-# install common utilities for arch linux only
+# install extra tools on arch linux only
 def do_common_utilities(distro, pms)
   unless distro == "arch"
     say "  Common utilities step is for Arch Linux only ('#{distro}' detected); skipping."
@@ -1614,7 +1635,7 @@ def detect_gpus
   gpus
 end
 
-# rough check for nvidia series and whether current drivers still cover it
+# simple check for nvidia model group and driver support
 def classify_nvidia_gpu(gpu_line)
   s = gpu_line.to_s
   return nil unless s.match?(/\bnvidia\b/i) || s.include?("0x10de")
@@ -2432,7 +2453,7 @@ def do_ldconfig
   end
 end
 
-# Uses persistent stamp tracking instead of atime
+# use saved time stamps instead of file read time
 def do_initramfs
   if which("update-initramfs")
     if stamp_stale?("initramfs")
@@ -2596,7 +2617,7 @@ def do_drop_caches
   run_quiet_logged("sync") && run_quiet_logged("sudo", "sh", "-c", "echo 3 > #{drop_path.shellescape}")
 end
 
-# mix category headers and steps into one flat list for scrolling
+# put section headings and items into one flat list for scrolling
 def build_menu_rows(steps)
   rows = []
   current_cat = nil
@@ -2841,7 +2862,7 @@ cat_c = "Category C — Advanced diagnostics"
 threaded_update_titles = ["Flatpak updates", "Snap updates", "Homebrew updates"].freeze
 
 all_steps = [
-  # routine stuff
+  # daily tasks
   { category: cat_a, default_selected: true, title: "Native package updates", fn: -> { do_pkg_updates(distro, pms, is_mint) } },
   { category: cat_a, default_selected: true, title: "Flatpak updates", fn: -> { do_flatpak(pms) } },
   { category: cat_a, default_selected: true, title: "Snap updates", fn: -> { do_snap(distro, pms, os_rel) } },
@@ -2852,7 +2873,7 @@ all_steps = [
   { category: cat_a, default_selected: true, title: "Thumbnail cleanup", fn: -> { do_thumbnail_cleanup } },
   { category: cat_a, default_selected: true, title: "Bash history alphabetical sort", fn: -> { do_bash_history_sort } },
 
-  # admin / setup tasks
+  # setup tasks
   { category: cat_b, default_selected: false, title: "Kernel headers", fn: -> { do_kernel_modules(distro, pms) } },
   { category: cat_b, default_selected: false, title: "NVIDIA driver setup", fn: -> { do_hybrid_nvidia_setup(distro, pms) } },
   { category: cat_b, default_selected: false, title: "ZRAM & swappiness setup", fn: -> { do_zram_and_swappiness(distro, pms) } },
@@ -2868,7 +2889,7 @@ all_steps = [
   { category: cat_b, default_selected: false, title: "ldconfig", fn: -> { do_ldconfig } },
   { category: cat_b, default_selected: false, title: "initramfs", fn: -> { do_initramfs } },
 
-  # heavier / diagnostic actions
+  # heavy or check tasks
   { category: cat_c, default_selected: false, title: "Drop caches (3)", fn: -> { do_drop_caches } },
   { category: cat_c, default_selected: false, title: "Aggressive log cleanup", fn: -> { do_logs(distro, pms) } }
 ]
@@ -2879,7 +2900,7 @@ if chosen_entries.nil?
   exit 0
 end
 
-# track pass/fail per step index for the final summary
+# save pass or fail for each step for the end summary
 results = Array.new(all_steps.length, nil)
 
 say "Rev: #{SCRIPT_REVISION} | Arch: #{arch} | Distro: #{distro} | Mint: #{is_mint ? 'yes' : 'no'} | Init: #{systemd_available? ? 'systemd+cron' : 'cron'} | Session: #{wayland_session? ? 'Wayland' : 'X11/TTY'}"
@@ -2887,7 +2908,7 @@ say "PMs: #{pms.select { |_, v| v }.keys.join(', ')}"
 say "Backups dir: #{BACKUP_DIR}"
 say "Logs dir: #{LOGS_DIR} (run log: #{File.basename(MAIN_LOG_FILE)})"
 
-# batch flatpak, snap, and brew together when selected while keeping pacman/yay and apt sequential
+# run flatpak, snap, and brew together when chosen, while keeping apt and pacman one at a time
 pending_threaded = []
 flush_threaded = lambda do
   return if pending_threaded.empty?
