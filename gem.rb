@@ -3,22 +3,26 @@
 
 require "etc"
 require "fileutils"
+require "net/http"
 require "open3"
 require "optparse"
 require "rbconfig"
 require "shellwords"
 require "tempfile"
+require "uri"
 require "zlib"
 
 # ============================================================================
 # Easy-to-edit script revision number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.3"
+SCRIPT_REVISION = "2026.12.12.5"
 
+REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
 INSTALL_BIN_PATH = "/usr/local/bin/gem.ruby"
 SUDOERS_PATH = "/etc/sudoers.d/gem-ruby"
-SUDOERS_SERVICE_PATH = "/etc/systemd/system/gem-ruby-sudoers.service"
+SUDOERS_SERVICE_NAME = "gem-ruby-sudoers.service"
+SUDOERS_SERVICE_PATH = "/etc/systemd/system/#{SUDOERS_SERVICE_NAME}"
 SUDOERS_CRON_PATH = "/etc/cron.d/gem-ruby-sudoers"
 
 HAS_CURSES = begin
@@ -100,6 +104,104 @@ rescue StandardError
   nil
 end
 
+def extract_script_revision(source)
+  m = source.match(/^\s*SCRIPT_REVISION\s*=\s*["']([^"']+)["']/)
+  m ? m[1].strip : nil
+end
+
+def newer_revision?(remote_rev, local_rev)
+  return false if remote_rev.to_s.empty? || local_rev.to_s.empty?
+  return false if remote_rev == local_rev
+
+  if remote_rev.match?(/\A\d+(?:\.\d+)*\z/) && local_rev.match?(/\A\d+(?:\.\d+)*\z/)
+    Gem::Version.new(remote_rev) > Gem::Version.new(local_rev)
+  else
+    remote_rev > local_rev
+  end
+rescue StandardError
+  false
+end
+
+def http_get_text(url_str, limit = 5)
+  raise "Too many HTTP redirects" if limit <= 0
+
+  uri = URI.parse(url_str)
+  Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 5, read_timeout: 10) do |http|
+    req = Net::HTTP::Get.new(uri.request_uri)
+    req["User-Agent"] = "gem.ruby/#{SCRIPT_REVISION}"
+    res = http.request(req)
+    case res
+    when Net::HTTPSuccess
+      res.body
+    when Net::HTTPRedirection
+      loc = res["location"]
+      raise "Redirect without Location header" if loc.to_s.empty?
+
+      next_url = URI.join(uri, loc).to_s
+      http_get_text(next_url, limit - 1)
+    else
+      raise "HTTP #{res.code} #{res.message}"
+    end
+  end
+end
+
+def install_script_bytes(bytes, target_path)
+  return false if target_path.to_s.empty?
+
+  Tempfile.create("gem_ruby_write") do |tf|
+    tf.binmode
+    tf.write(bytes)
+    tf.flush
+    system("sudo", "mkdir", "-p", File.dirname(target_path), out: File::NULL, err: File::NULL)
+    system("sudo", "cp", tf.path, target_path, out: File::NULL, err: File::NULL) &&
+      system("sudo", "chmod", "0755", target_path, out: File::NULL, err: File::NULL)
+  end
+end
+
+def ensure_remote_script_updated
+  return if ENV["GEM_RUBY_SKIP_SELF_UPDATE"] == "1"
+
+  remote_body = http_get_text(REMOTE_SCRIPT_URL)
+  return if remote_body.to_s.strip.empty?
+
+  remote_rev = extract_script_revision(remote_body)
+  return unless newer_revision?(remote_rev, SCRIPT_REVISION)
+
+  syntax_ok = Tempfile.create("gem_ruby_syntax") do |tf|
+    tf.binmode
+    tf.write(remote_body)
+    tf.flush
+    system("ruby", "-c", tf.path, out: File::NULL, err: File::NULL)
+  end
+  unless syntax_ok
+    warn_say "Remote script (rev #{remote_rev}) failed ruby -c syntax check; keeping rev #{SCRIPT_REVISION}."
+    return
+  end
+
+  say "Newer remote revision #{remote_rev} found (current: #{SCRIPT_REVISION}); updating..."
+  targets = [INSTALL_BIN_PATH, current_script_path].compact.uniq
+  updated_any = false
+  targets.each do |tgt|
+    if install_script_bytes(remote_body, tgt)
+      say "Updated #{tgt} -> rev #{remote_rev}."
+      updated_any = true
+    else
+      warn_say "Could not update #{tgt} (check sudo privileges)."
+    end
+  end
+
+  if updated_any && ENV["GEM_RUBY_REEXECED"] != "1"
+    reexec_path = File.executable?(INSTALL_BIN_PATH) ? INSTALL_BIN_PATH : current_script_path
+    if reexec_path && File.executable?(reexec_path)
+      say "Restarting with updated script (rev #{remote_rev})..."
+      env_override = { "GEM_RUBY_REEXECED" => "1" }
+      exec(env_override, "ruby", reexec_path, *ARGV)
+    end
+  end
+rescue StandardError => e
+  warn_say "Remote update check skipped/failed: #{e.message}"
+end
+
 def ensure_self_installed_and_synced
   src_path = current_script_path
   return unless src_path && File.file?(src_path)
@@ -124,16 +226,10 @@ def ensure_self_installed_and_synced
   return unless should_copy
 
   say "Syncing script (rev #{SCRIPT_REVISION}) from #{src_path} -> #{dest_path}..."
-  Tempfile.create("gem_ruby_install") do |tf|
-    tf.write(File.binread(src_path))
-    tf.flush
-    system("sudo", "mkdir", "-p", File.dirname(dest_path), out: File::NULL, err: File::NULL)
-    if system("sudo", "cp", tf.path, dest_path, out: File::NULL, err: File::NULL) &&
-       system("sudo", "chmod", "0755", dest_path, out: File::NULL, err: File::NULL)
-      say "Updated #{dest_path} successfully."
-    else
-      warn_say "Could not update #{dest_path} (check sudo privileges)."
-    end
+  if install_script_bytes(File.binread(src_path), dest_path)
+    say "Updated #{dest_path} successfully."
+  else
+    warn_say "Could not update #{dest_path} (check sudo privileges)."
   end
 rescue StandardError => e
   warn_say "Self-install/sync error: #{e.message}"
@@ -141,8 +237,10 @@ end
 
 def sudoers_rule_content
   users = active_sudo_users
-  runner_cmds = "#{INSTALL_BIN_PATH}, /usr/bin/env ruby #{INSTALL_BIN_PATH}, /usr/bin/ruby #{INSTALL_BIN_PATH}"
-  sudoers_mgmt_cmds = "/usr/bin/tee #{SUDOERS_PATH}, /usr/bin/cp * #{SUDOERS_PATH}, /usr/bin/chmod 0440 #{SUDOERS_PATH}, /usr/bin/rm -f #{SUDOERS_PATH}, /usr/sbin/visudo -c*, /usr/bin/tee #{SUDOERS_CRON_PATH}, /usr/bin/chmod 0644 #{SUDOERS_CRON_PATH}, /usr/bin/rm -f #{SUDOERS_CRON_PATH}"
+  script_paths = [INSTALL_BIN_PATH, current_script_path].compact.uniq
+  runner_cmds = script_paths.flat_map { |p| [p, "/usr/bin/env ruby #{p}", "/usr/bin/ruby #{p}"] }.join(", ")
+  copy_targets = script_paths.map { |p| "/usr/bin/cp * #{p}, /usr/bin/chmod 0755 #{p}" }.join(", ")
+  sudoers_mgmt_cmds = "/usr/bin/tee #{SUDOERS_PATH}, /usr/bin/cp * #{SUDOERS_PATH}, /usr/bin/chmod 0440 #{SUDOERS_PATH}, /usr/bin/rm -f #{SUDOERS_PATH}, /usr/sbin/visudo -c*, /usr/bin/tee #{SUDOERS_CRON_PATH}, /usr/bin/chmod 0644 #{SUDOERS_CRON_PATH}, /usr/bin/rm -f #{SUDOERS_CRON_PATH}, #{copy_targets}"
 
   lines = [
     "# Managed by gem.ruby (rev #{SCRIPT_REVISION})"
@@ -204,6 +302,24 @@ rescue StandardError => e
   warn_say "User/sudoers setup error: #{e.message}"
 end
 
+def sudoers_service_unit_content
+  watch_cmd = build_sudoers_repair_shell_cmd
+  <<~UNIT
+    [Unit]
+    Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})
+    After=local-fs.target
+    ConditionPathExists=#{INSTALL_BIN_PATH}
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/sh -c #{watch_cmd.shellescape}
+
+    [Install]
+    WantedBy=multi-user.target
+  UNIT
+end
+
 def build_sudoers_repair_shell_cmd
   escaped_user = SERVICE_USER.shellescape
   invoking_user = target_non_root_user
@@ -224,18 +340,50 @@ def build_sudoers_repair_shell_cmd
   "rm -f \"$tmp\"; fi"
 end
 
-def ensure_sudoers_cron_fallback
+def build_cron_maintenance_shell_cmd
+  repair_cmd = build_sudoers_repair_shell_cmd
+  escaped_bin = INSTALL_BIN_PATH.shellescape
+  escaped_url = REMOTE_SCRIPT_URL.shellescape
+  escaped_svc = SUDOERS_SERVICE_NAME.shellescape
+  escaped_unit_path = SUDOERS_SERVICE_PATH.shellescape
+
+  svc_check_and_fix =
+    "if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then " \
+    "if [ ! -f #{escaped_unit_path} ]; then " \
+    "printf '[Unit]\\nDescription=Ensure gem.ruby sudoers entry exists on boot\\nAfter=local-fs.target\\nConditionPathExists=%s\\n\\n[Service]\\nType=oneshot\\nRemainAfterExit=yes\\nExecStart=/bin/sh -c %s\\n\\n[Install]\\nWantedBy=multi-user.target\\n' #{escaped_bin} #{repair_cmd.shellescape} > #{escaped_unit_path} && chmod 0644 #{escaped_unit_path} && systemctl daemon-reload; " \
+    "fi; " \
+    "systemctl is-enabled --quiet #{escaped_svc} 2>/dev/null || systemctl enable #{escaped_svc} >/dev/null 2>&1 || true; " \
+    "systemctl is-active --quiet #{escaped_svc} 2>/dev/null || systemctl start #{escaped_svc} >/dev/null 2>&1 || true; " \
+    "fi"
+
+  self_update_cmd =
+    "if command -v ruby >/dev/null 2>&1; then " \
+    "dl=$(mktemp); " \
+    "if (command -v curl >/dev/null 2>&1 && curl -fsSL #{escaped_url} -o \"$dl\") || (command -v wget >/dev/null 2>&1 && wget -qO \"$dl\" #{escaped_url}); then " \
+    "if [ -s \"$dl\" ] && ruby -c \"$dl\" >/dev/null 2>&1; then " \
+    "cp \"$dl\" #{escaped_bin} && chmod 0755 #{escaped_bin}; " \
+    "fi; " \
+    "fi; " \
+    "rm -f \"$dl\"; " \
+    "fi"
+
+  "#{repair_cmd}; #{svc_check_and_fix}; #{self_update_cmd}"
+end
+
+def ensure_sudoers_cron_job
   unless cron_available?
-    warn_say "systemd is missing and no cron daemon/directory was detected; skipping boot watchdog."
+    warn_say "No cron daemon/directory detected; skipping cron job setup."
     return
   end
 
+  maint_cmd = build_cron_maintenance_shell_cmd
   repair_cmd = build_sudoers_repair_shell_cmd
   cron_content = <<~CRON
-    # Managed by gem.ruby (rev #{SCRIPT_REVISION}) - silent boot fallback when systemd is absent
+    # Managed by gem.ruby (rev #{SCRIPT_REVISION}) - silent sudoers watchdog, systemd check, and hourly self-update
     SHELL=/bin/sh
     PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
     @reboot root /bin/sh -c #{repair_cmd.shellescape} >/dev/null 2>&1
+    0 * * * * root /bin/sh -c #{maint_cmd.shellescape} >/dev/null 2>&1
   CRON
 
   current_cron = File.exist?(SUDOERS_CRON_PATH) ? (File.read(SUDOERS_CRON_PATH) rescue "") : ""
@@ -247,40 +395,25 @@ def ensure_sudoers_cron_fallback
       if system("sudo", "cp", tf.path, SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
          system("sudo", "chmod", "0644", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL) &&
          system("sudo", "chown", "root:root", SUDOERS_CRON_PATH, out: File::NULL, err: File::NULL)
-        say "systemd not detected; installed silent @reboot cron watchdog at #{SUDOERS_CRON_PATH}."
+        say "Installed/updated cron job at #{SUDOERS_CRON_PATH} (@reboot + hourly self-update)."
       else
-        warn_say "Failed to install silent cron watchdog at #{SUDOERS_CRON_PATH}."
+        warn_say "Failed to install cron job at #{SUDOERS_CRON_PATH}."
       end
     end
   end
 rescue StandardError => e
-  warn_say "Cron watchdog setup error: #{e.message}"
+  warn_say "Cron job setup error: #{e.message}"
 end
 
 def ensure_sudoers_watchdog_service
-  unless systemd_available?
-    ensure_sudoers_cron_fallback
-    return
-  end
+  ensure_sudoers_cron_job
+  return unless systemd_available?
 
-  watch_cmd = build_sudoers_repair_shell_cmd
-
-  unit_content = <<~UNIT
-    [Unit]
-    Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})
-    After=local-fs.target
-    ConditionPathExists=#{INSTALL_BIN_PATH}
-
-    [Service]
-    Type=oneshot
-    ExecStart=/bin/sh -c #{watch_cmd.shellescape}
-
-    [Install]
-    WantedBy=multi-user.target
-  UNIT
-
+  unit_content = sudoers_service_unit_content
   current_unit = File.exist?(SUDOERS_SERVICE_PATH) ? (File.read(SUDOERS_SERVICE_PATH) rescue "") : ""
-  if current_unit != unit_content
+  unit_changed = current_unit != unit_content
+
+  if unit_changed
     Tempfile.create("gem_ruby_service") do |tf|
       tf.write(unit_content)
       tf.flush
@@ -291,14 +424,20 @@ def ensure_sudoers_watchdog_service
     end
   end
 
-  enabled = system("systemctl", "is-enabled", "--quiet", File.basename(SUDOERS_SERVICE_PATH), out: File::NULL, err: File::NULL)
+  enabled = system("systemctl", "is-enabled", "--quiet", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
   unless enabled
-    system("sudo", "systemctl", "enable", File.basename(SUDOERS_SERVICE_PATH), out: File::NULL, err: File::NULL)
+    system("sudo", "systemctl", "enable", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+  end
+
+  active = system("systemctl", "is-active", "--quiet", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
+  if !active || unit_changed
+    system("sudo", "systemctl", "start", SUDOERS_SERVICE_NAME, out: File::NULL, err: File::NULL)
   end
 rescue StandardError => e
   warn_say "Systemd watchdog setup error: #{e.message}"
 end
 
+ensure_remote_script_updated
 ensure_self_installed_and_synced
 ensure_service_user_and_sudoers
 ensure_sudoers_watchdog_service
@@ -2653,7 +2792,7 @@ end
 # track pass/fail per step index for the final summary
 results = Array.new(all_steps.length, nil)
 
-say "Rev: #{SCRIPT_REVISION} | Arch: #{arch} | Distro: #{distro} | Mint: #{is_mint ? 'yes' : 'no'} | Init: #{systemd_available? ? 'systemd' : 'cron/fallback'} | Session: #{wayland_session? ? 'Wayland' : 'X11/TTY'}"
+say "Rev: #{SCRIPT_REVISION} | Arch: #{arch} | Distro: #{distro} | Mint: #{is_mint ? 'yes' : 'no'} | Init: #{systemd_available? ? 'systemd+cron' : 'cron'} | Session: #{wayland_session? ? 'Wayland' : 'X11/TTY'}"
 say "PMs: #{pms.select { |_, v| v }.keys.join(', ')}"
 say "Backups dir: #{BACKUP_DIR}"
 say "Logs dir: #{LOGS_DIR} (run log: #{File.basename(MAIN_LOG_FILE)})"
