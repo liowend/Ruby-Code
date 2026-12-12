@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.12.43"
+SCRIPT_REVISION = "2026.12.12.44"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -1707,10 +1707,10 @@ def discover_block_devices
       end
     end
 
-    out, st = Open3.capture2("lsblk", "-pr", err: File::NULL)
+    out, st = Open3.capture2("lsblk", "-prP", err: File::NULL)
     if st.success?
       out.lines.each do |line|
-        m = line.match(/\ANAME="([^"]*)".*?\bTYPE="([^"]*)".*?(?:\bFSTYPE="([^"]*)")?.*?(?:\bMOUNTPOINT="([^"]*)")?.*?(?:\bSIZE="([^"]*)")?.*?(?:\bRM="([^"]*)")?/)
+        m = line.match(/\ANAME="([^"]*)".*?\bTYPE="([^"]*)".*?(?:\bFSTYPE="([^"]*)")?.*?(?:\bMOUNTPOINTS?="([^"]*)")?.*?(?:\bSIZE="([^"]*)")?.*?(?:\bRM="([^"]*)")?/)
         next unless m
 
         dev = m[1].to_s
@@ -1718,7 +1718,7 @@ def discover_block_devices
 
         dev_type = m[2].to_s
         fstype = m[3].to_s
-        mp = m[4].to_s
+        mp = m[4].to_s.split.first.to_s
         size = m[5].to_s
         rm = m[6].to_s
 
@@ -2970,7 +2970,7 @@ def do_wine_wipe_and_reinstall_verbs(distro = "other", pms = {})
   return true if verbs.empty?
   return false unless which("winetricks")
 
-  run_human_logged("WINEPREFIX=#{wineprefix.shellescape} WINEDEBUG=-all winetricks -q -unattended #{verbs.map(&:shellescape).join(' ')}")
+  run_human_logged("WINEPREFIX=#{wineprefix.shellescape} WINEDEBUG=-all winetricks -q #{verbs.map(&:shellescape).join(' ')}")
 end
 
 def do_wine_wipe_only
