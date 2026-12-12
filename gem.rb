@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.15"
+SCRIPT_REVISION = "2026.12.12.17"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -143,6 +143,58 @@ rescue ArgumentError
   false
 end
 
+def service_user_home_dir
+  return "/home/#{SERVICE_USER}" if SERVICE_USER.to_s.empty?
+
+  begin
+    pw = Etc.getpwnam(SERVICE_USER)
+    return pw.dir if pw && !pw.dir.to_s.empty?
+  rescue ArgumentError
+    # fall back below
+  end
+
+  "/home/#{SERVICE_USER}"
+end
+
+def ensure_service_user_home_dir
+  return false if SERVICE_USER.to_s.empty?
+
+  home_dir = service_user_home_dir
+  return true if Dir.exist?(home_dir)
+
+  return false unless which("sudo")
+
+  pw = begin
+    Etc.getpwnam(SERVICE_USER)
+  rescue ArgumentError
+    nil
+  end
+
+  owner_spec = if pw
+                 grp = begin
+                   Etc.getgrgid(pw.gid).name
+                 rescue ArgumentError
+                   pw.gid.to_s
+                 end
+                 "#{pw.uid}:#{grp}"
+               else
+                 "#{SERVICE_USER}:#{SERVICE_USER}"
+               end
+
+  say "Ensuring home directory #{home_dir} exists for #{SERVICE_USER}..."
+  if system("sudo", "mkdir", "-p", home_dir, out: File::NULL, err: File::NULL) &&
+     system("sudo", "chown", "-R", owner_spec, home_dir, out: File::NULL, err: File::NULL)
+    say "Created #{home_dir} (owner: #{owner_spec})."
+    true
+  else
+    warn_say "Failed to create or set ownership on #{home_dir} via sudo."
+    false
+  end
+rescue StandardError => e
+  warn_say "Service-user home directory check error: #{e.message}"
+  false
+end
+
 def running_as_service_user?
   return false if SERVICE_USER.to_s.empty?
 
@@ -169,6 +221,8 @@ def maybe_exec_as_service_user
 
   return unless system("sudo", "-n", "-u", SERVICE_USER, "true", out: File::NULL, err: File::NULL)
 
+  ensure_self_installed_and_synced
+  ensure_service_user_home_dir
   script_path = File.executable?(INSTALL_BIN_PATH) ? INSTALL_BIN_PATH : current_script_path
   return unless script_path && File.exist?(script_path)
 
@@ -448,6 +502,8 @@ def ensure_service_user_and_sudoers
     end
   end
 
+  ensure_service_user_home_dir
+
   desired = sudoers_rule_content
   return unless sudoers_needs_update?(desired)
 
@@ -645,6 +701,7 @@ rescue StandardError => e
   warn_say "Systemd watchdog setup error: #{e.message}"
 end
 
+ensure_service_user_home_dir if !running_as_service_user? && !Process.euid.zero?
 maybe_exec_as_service_user
 ensure_remote_script_updated
 ensure_self_installed_and_synced
