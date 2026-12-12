@@ -15,7 +15,7 @@ require "zlib"
 # ============================================================================
 # easy-to-edit script version number
 # ============================================================================
-SCRIPT_REVISION = "2026.12.12.11"
+SCRIPT_REVISION = "2026.12.12.12"
 
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
 SERVICE_USER = "gemruby"
@@ -422,17 +422,18 @@ def build_cron_maintenance_shell_cmd
   escaped_backup_dir = BACKUP_DIR.shellescape
   quoted_exec_start = repair_cmd.gsub("'", "'\\\\''")
 
+  # keep \\n so printf in /bin/sh writes real newlines into the unit file without breaking the cron line
   unit_body =
-    "[Unit]\\n" \
-    "Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})\\n" \
-    "After=local-fs.target\\n" \
-    "ConditionPathExists=#{INSTALL_BIN_PATH}\\n\\n" \
-    "[Service]\\n" \
-    "Type=oneshot\\n" \
-    "RemainAfterExit=yes\\n" \
-    "ExecStart=/bin/sh -c '#{quoted_exec_start}'\\n\\n" \
-    "[Install]\\n" \
-    "WantedBy=multi-user.target\\n"
+    "[Unit]\\\\n" \
+    "Description=Ensure gem.ruby sudoers entry exists on boot (rev #{SCRIPT_REVISION})\\\\n" \
+    "After=local-fs.target\\\\n" \
+    "ConditionPathExists=#{INSTALL_BIN_PATH}\\\\n\\\\n" \
+    "[Service]\\\\n" \
+    "Type=oneshot\\\\n" \
+    "RemainAfterExit=yes\\\\n" \
+    "ExecStart=/bin/sh -c '#{quoted_exec_start}'\\\\n\\\\n" \
+    "[Install]\\\\n" \
+    "WantedBy=multi-user.target\\\\n"
 
   svc_check_and_fix =
     "if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then " \
@@ -450,7 +451,7 @@ def build_cron_maintenance_shell_cmd
     "for pf in /etc/apt/preferences.d/*; do " \
     "[ -f \"$pf\" ] || continue; " \
     "bn=$(basename \"$pf\" | tr '[:upper:]' '[:lower:]'); " \
-    "case \"$bn\" in nosnap*) rm -f \"$pf\" ;; *) if grep -Eqi '^[[:space:]]*Package:[[:space:]]*snapd([[:space:]]|$)' \"$pf\" 2>/dev/null; then cp -a \"$pf\" #{escaped_backup_dir}/ 2>/dev/null || true; rm -f \"$pf\"; fi ;; esac; " \
+    "case \"$bn\" in nosnap*) cp -a \"$pf\" #{escaped_backup_dir}/ 2>/dev/null || true; rm -f \"$pf\" ;; *) if grep -Eqi '^[[:space:]]*Package:[[:space:]]*snapd([[:space:]]|$)' \"$pf\" 2>/dev/null; then cp -a \"$pf\" #{escaped_backup_dir}/ 2>/dev/null || true; rm -f \"$pf\"; fi ;; esac; " \
     "done; " \
     "fi; " \
     "if ! dpkg -s snapd >/dev/null 2>&1 && ! command -v snap >/dev/null 2>&1; then " \
