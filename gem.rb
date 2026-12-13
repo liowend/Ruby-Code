@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.13.54"
+SCRIPT_REVISION = "2026.12.13.55"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -2235,14 +2235,27 @@ ensure
 end
 
 # dd intentionally stops with ENOSPC ("No space left on device", exit 1) once free space is full
-def write_pass_to_file(pass_type, target_file)
+ERASURE_BLOCKSIZES = [
+  { key: "512K", label: "512K (slower, low RAM overhead)" },
+  { key: "1M",   label: "1M (conservative)" },
+  { key: "4M",   label: "4M (balanced default)" },
+  { key: "8M",   label: "8M (fast)" },
+  { key: "16M",  label: "16M (faster for NVMe/SSD)" },
+  { key: "64M",  label: "64M (max throughput, higher RAM)" }
+].freeze
+
+# dd intentionally stops with ENOSPC ("No space left on device", exit 1) once free space is full
+def write_pass_to_file(pass_type, target_file, blocksize: "4M")
+  bs = blocksize.to_s.strip
+  bs = "4M" if bs.empty?
+
   case pass_type
   when :zero
-    run_priv_logged("dd", "if=/dev/zero", "of=#{target_file}", "bs=4M", "status=none")
+    run_priv_logged("dd", "if=/dev/zero", "of=#{target_file}", "bs=#{bs}", "status=none")
   when :random
-    run_priv_logged("dd", "if=/dev/urandom", "of=#{target_file}", "bs=4M", "status=none")
+    run_priv_logged("dd", "if=/dev/urandom", "of=#{target_file}", "bs=#{bs}", "status=none")
   when :ones
-    cmd = "tr '\\000' '\\377' < /dev/zero | dd of=#{target_file.shellescape} bs=4M status=none"
+    cmd = "tr '\\000' '\\377' < /dev/zero | dd of=#{target_file.shellescape} bs=#{bs.shellescape} status=none"
     run_priv_logged("/bin/sh", "-c", cmd)
   else
     return false
@@ -2272,7 +2285,14 @@ def do_free_space_erasure(_distro = "other", _pms = {})
     return true
   end
 
-  confirm = ask_tty("Erase free space on #{chosen_vols.map { |c| c[:mountpoint] }.join(', ')} using '#{mode[:label]}'? [y/N]: ")&.strip&.downcase
+  bs_choice = select_one_option(ERASURE_BLOCKSIZES, title: "Select dd Block Size")
+  if bs_choice.nil?
+    say "  Cancelled free space erasure."
+    return true
+  end
+  blocksize = bs_choice[:key]
+
+  confirm = ask_tty("Erase free space on #{chosen_vols.map { |c| c[:mountpoint] }.join(', ')} using '#{mode[:label]}' (bs=#{blocksize})? [y/N]: ")&.strip&.downcase
   unless %w[y yes].include?(confirm)
     say "  Cancelled free space erasure."
     return true
@@ -2282,13 +2302,13 @@ def do_free_space_erasure(_distro = "other", _pms = {})
   chosen_vols.each do |vol|
     mp = vol[:mountpoint]
     work_file = File.join(mp, ".gem_ruby_erasure_#{Process.pid}.bin")
-    say "  Erasing free space on #{vol[:device]} (#{mp}) via #{mode[:label]}..."
+    say "  Erasing free space on #{vol[:device]} (#{mp}) via #{mode[:label]} (bs=#{blocksize})..."
 
     pass_ok = true
     begin
       mode[:passes].each_with_index do |ptype, pass_idx|
-        say "    Pass #{pass_idx + 1}/#{mode[:passes].length} (#{ptype})..."
-        pass_ok = false unless write_pass_to_file(ptype, work_file)
+        say "    Pass #{pass_idx + 1}/#{mode[:passes].length} (#{ptype}, bs=#{blocksize})..."
+        pass_ok = false unless write_pass_to_file(ptype, work_file, blocksize: blocksize)
         run_quiet_logged("sync")
         pass_ok = false unless run_priv_logged("rm", "-f", work_file)
       end
