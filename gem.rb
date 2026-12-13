@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.13.52"
+SCRIPT_REVISION = "2026.12.13.53"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -2365,7 +2365,7 @@ def do_deleted_file_scan(distro = "other", pms = {})
     if which("fls")
       out, st = Open3.capture2(*priv_cmd("fls", "-r", "-d", dev), err: File::NULL)
       if st.success?
-        out.lines.each do |line|
+        out.force_encoding("UTF-8").scrub("?").lines.each do |line|
           next if line.strip.empty?
 
           findings << { target: dev, raw: line.strip, inode: line[/\*\s+[^:]+:\s*([0-9]+):/, 1] }
@@ -2374,7 +2374,7 @@ def do_deleted_file_scan(distro = "other", pms = {})
     elsif which("debugfs") && tgt[:fstype].to_s.downcase == "ext4"
       out, st = Open3.capture2(*priv_cmd("debugfs", "-R", "lsdel", dev), err: File::NULL)
       if st.success?
-        out.lines.drop(1).each do |line|
+        out.force_encoding("UTF-8").scrub("?").lines.drop(1).each do |line|
           next if line.strip.empty?
 
           cols = line.strip.split(/\s+/)
