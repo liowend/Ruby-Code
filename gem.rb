@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.13.53"
+SCRIPT_REVISION = "2026.12.13.54"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -2321,6 +2321,7 @@ def do_ntfsfix_unmounted(distro, pms)
 end
 
 # deleted file scan with auto-saved list, delete, and restore
+# deleted file scan with auto-saved list, delete, and restore
 def do_deleted_file_scan(distro = "other", pms = {})
   unless which("fls") || which("debugfs")
     need_cmd("fls", distro, pms) || need_cmd("debugfs", distro, pms)
@@ -2351,10 +2352,11 @@ def do_deleted_file_scan(distro = "other", pms = {})
     need_cmd("icat", distro, pms)
   end
 
+  restore_base = File.join(caller_home_dir, "restore")
   ensure_dir_for_service_user(LOGS_DIR)
-  ensure_dir_for_service_user(BACKUP_DIR)
+  ensure_dir_for_service_user(restore_base)
   list_file = File.join(LOGS_DIR, "deleted_files_#{RUN_STAMP}.txt")
-  restore_root = File.join(BACKUP_DIR, "recovered_files_#{RUN_STAMP}")
+  restore_root = File.join(restore_base, "recovered_files_#{RUN_STAMP}")
 
   all_ok = true
   chosen.each do |tgt|
@@ -2363,22 +2365,34 @@ def do_deleted_file_scan(distro = "other", pms = {})
     findings = []
 
     if which("fls")
-      out, st = Open3.capture2(*priv_cmd("fls", "-r", "-d", dev), err: File::NULL)
+      cmd = priv_cmd("fls", "-r", "-d", "-p", dev)
+      log_line("CMD: #{cmd.join(' ')}")
+      out, err, st = Open3.capture3(*cmd)
+      log_line("[exit=#{st.exitstatus}] stderr=#{err.strip}") unless err.to_s.strip.empty?
       if st.success?
         out.force_encoding("UTF-8").scrub("?").lines.each do |line|
-          next if line.strip.empty?
+          stripped = line.strip
+          next if stripped.empty?
 
-          findings << { target: dev, raw: line.strip, inode: line[/\*\s+[^:]+:\s*([0-9]+):/, 1] }
+          inode = stripped[/\*\s*([0-9]+)/, 1]
+          findings << { target: dev, raw: stripped, inode: inode }
         end
+      else
+        warn_say "  fls failed on #{dev}: #{err.strip}" unless err.to_s.strip.empty?
       end
     elsif which("debugfs") && tgt[:fstype].to_s.downcase == "ext4"
-      out, st = Open3.capture2(*priv_cmd("debugfs", "-R", "lsdel", dev), err: File::NULL)
+      cmd = priv_cmd("debugfs", "-R", "lsdel", dev)
+      log_line("CMD: #{cmd.join(' ')}")
+      out, err, st = Open3.capture3(*cmd)
+      log_line("[exit=#{st.exitstatus}] stderr=#{err.strip}") unless err.to_s.strip.empty?
       if st.success?
         out.force_encoding("UTF-8").scrub("?").lines.drop(1).each do |line|
-          next if line.strip.empty?
+          stripped = line.strip
+          next if stripped.empty?
 
-          cols = line.strip.split(/\s+/)
-          findings << { target: dev, raw: line.strip, inode: cols.first }
+          cols = stripped.split(/\s+/)
+          inode = cols.first if cols.first&.match?(/\A\d+\z/)
+          findings << { target: dev, raw: stripped, inode: inode }
         end
       end
     end
@@ -2394,20 +2408,25 @@ def do_deleted_file_scan(distro = "other", pms = {})
     end
 
     say "  Auto-saved deleted files list for #{dev} -> #{list_file} (#{findings.length} entry/entries)."
+    log_line("Scan #{dev}: #{findings.length} deleted entry/entries saved to #{list_file}")
 
     case action_choice[:key]
     when :restore
-      if which("icat") && !findings.empty?
+      recoverable = findings.reject { |item| item[:inode].to_s.empty? }
+      if which("icat") && !recoverable.empty?
         target_rec_dir = File.join(restore_root, File.basename(dev))
-        FileUtils.mkdir_p(target_rec_dir)
-        findings.each_with_index do |item, i|
-          next if item[:inode].to_s.empty?
-
+        ensure_dir_for_service_user(target_rec_dir)
+        restored_count = 0
+        recoverable.each_with_index do |item, i|
           out_path = File.join(target_rec_dir, "inode_#{item[:inode]}_#{i}.bin")
-          cmd = "#{priv_cmd('icat', dev, item[:inode]).map(&:shellescape).join(' ')} > #{out_path.shellescape} 2>/dev/null || true"
-          run_priv_logged("/bin/sh", "-c", cmd)
+          cmd = "#{priv_cmd('icat', dev, item[:inode]).map(&:shellescape).join(' ')} > #{out_path.shellescape} 2>/dev/null"
+          if run_priv_logged("/bin/sh", "-c", cmd) && File.exist?(out_path) && File.size(out_path).positive?
+            restored_count += 1
+          else
+            FileUtils.rm_f(out_path)
+          end
         end
-        say "  Restored candidate files to #{target_rec_dir}."
+        say "  Restored #{restored_count}/#{recoverable.length} non-empty file(s) to #{target_rec_dir}."
       else
         say "  No recoverable inodes or icat unavailable; list saved at #{list_file}."
       end
