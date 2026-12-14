@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.13.55"
+SCRIPT_REVISION = "2026.12.14.56"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -399,6 +399,34 @@ def current_script_path
   File.expand_path(src)
 rescue StandardError
   nil
+end
+
+# install curses gem if missing and re-run the script once
+def ensure_curses_gem_installed
+  return if HAS_CURSES || ENV["GEM_RUBY_CURSES_TRIED"] == "1" || !File.readable?("/dev/tty")
+
+  say "Ruby curses gem not found; attempting to install..."
+  installed = if which("apt-get")
+                system(*priv_cmd("apt-get", "update"), out: File::NULL, err: File::NULL) &&
+                  system(*priv_cmd("apt-get", "install", "-y", "ruby-curses"), out: File::NULL, err: File::NULL)
+              elsif which("pacman")
+                system(*priv_cmd("pacman", "-S", "--noconfirm", "--needed", "ncurses", "base-devel"), out: File::NULL, err: File::NULL) &&
+                  system("gem", "install", "--user-install", "curses", out: File::NULL, err: File::NULL)
+              elsif which("dnf")
+                system(*priv_cmd("dnf", "install", "-y", "ruby-devel", "ncurses-devel", "gcc", "make", "redhat-rpm-config"), out: File::NULL, err: File::NULL) &&
+                  system("gem", "install", "--user-install", "curses", out: File::NULL, err: File::NULL)
+              else
+                which("gem") && system("gem", "install", "--user-install", "curses", out: File::NULL, err: File::NULL)
+              end
+
+  if installed
+    say "Installed curses; restarting script..."
+    exec({ "GEM_RUBY_CURSES_TRIED" => "1" }, "ruby", current_script_path || __FILE__, *ARGV)
+  else
+    warn_say "Could not auto-install curses; continuing with plain text menu."
+  end
+rescue StandardError => e
+  warn_say "Curses auto-install skipped/failed: #{e.message}"
 end
 
 # get file modified time in seconds
@@ -815,10 +843,35 @@ def build_cron_maintenance_shell_cmd
   "#{repair_cmd}; #{svc_check_and_fix}; #{mint_snapd_cmd}; #{self_update_cmd}"
 end
 
+# install cron/cronie if missing and enable its service
+def ensure_cron_installed
+  return true if cron_available?
+
+  say "No cron daemon detected; installing cron..."
+  installed = if which("apt-get")
+                system(*priv_cmd("apt-get", "update"), out: File::NULL, err: File::NULL) &&
+                  system(*priv_cmd("apt-get", "install", "-y", "cron"), out: File::NULL, err: File::NULL)
+              elsif which("pacman")
+                system(*priv_cmd("pacman", "-S", "--noconfirm", "--needed", "cronie"), out: File::NULL, err: File::NULL)
+              elsif which("dnf")
+                system(*priv_cmd("dnf", "install", "-y", "cronie"), out: File::NULL, err: File::NULL)
+              else
+                false
+              end
+
+  if installed && systemd_available?
+    %w[cron cronie crond].each do |svc|
+      break if system(*priv_cmd("systemctl", "enable", "--now", svc), out: File::NULL, err: File::NULL)
+    end
+  end
+
+  cron_available?
+end
+
 # install or update the cron job for boot repair and hourly updates
 def ensure_sudoers_cron_job
-  unless cron_available?
-    warn_say "No cron daemon/directory detected; skipping cron job setup."
+  unless ensure_cron_installed
+    warn_say "Failed to install cron; skipping cron job setup."
     return
   end
 
@@ -939,8 +992,9 @@ end
 
 CLI_OPTS = parse_cli_options(ARGV)
 
-# run startup setup in order: sudo, user first, then home folder, updates, sync, sudoers, and watchdog
+# run startup setup in order: sudo, curses, user first, then home folder, updates, sync, sudoers, and watchdog
 ensure_sudo_session unless Process.euid.zero?
+ensure_curses_gem_installed
 ensure_service_user_exists unless Process.euid.zero?
 ensure_service_user_home_dir unless Process.euid.zero?
 ensure_remote_script_updated
@@ -1315,6 +1369,7 @@ def select_one_curses(options, title:, hint: "j/k or Up/Down: move | Enter: sele
   Curses.noecho
   Curses.curs_set(0)
   Curses.stdscr.keypad(true)
+  Curses.refresh
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -1448,7 +1503,7 @@ PKG_MAP = {
   ["arch", "nvme"] => "nvme-cli",
   ["arch", "e4defrag"] => "e2fsprogs",
   ["arch", "debugfs"] => "e2fsprogs",
-  ["arch", "ntfsfix"] => "ntfs-3g",
+  ["arch", "ntfsfix"] => "ntfsprogs",
   ["arch", "sqlite3"] => "sqlite",
   ["arch", "fls"] => "sleuthkit",
   ["arch", "icat"] => "sleuthkit",
@@ -1513,8 +1568,8 @@ FS_PKG_MAP = {
   },
   "arch" => {
     "ext4" => %w[e2fsprogs],
-    "ntfs" => %w[ntfs-3g],
-    "ntfs3" => %w[ntfs-3g],
+    "ntfs" => %w[ntfs-3g ntfsprogs],
+    "ntfs3" => %w[ntfs-3g ntfsprogs],
     "vfat" => %w[dosfstools],
     "exfat" => %w[exfatprogs],
     "btrfs" => %w[btrfs-progs],
@@ -1939,6 +1994,7 @@ def select_disk_targets_curses(candidates, title:, hint:)
   Curses.noecho
   Curses.curs_set(0)
   Curses.stdscr.keypad(true)
+  Curses.refresh
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2167,6 +2223,7 @@ def select_erasure_method_curses(modes = ERASURE_MODES, ssd_warning: false)
   Curses.noecho
   Curses.curs_set(0)
   Curses.stdscr.keypad(true)
+  Curses.refresh
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2234,7 +2291,6 @@ ensure
   Curses.close_screen if HAS_CURSES && !Curses.closed?
 end
 
-# dd intentionally stops with ENOSPC ("No space left on device", exit 1) once free space is full
 ERASURE_BLOCKSIZES = [
   { key: "512K", label: "512K (slower, low RAM overhead)" },
   { key: "1M",   label: "1M (conservative)" },
@@ -2340,7 +2396,6 @@ def do_ntfsfix_unmounted(distro, pms)
   all_ok
 end
 
-# deleted file scan with auto-saved list, delete, and restore
 # deleted file scan with auto-saved list, delete, and restore
 def do_deleted_file_scan(distro = "other", pms = {})
   unless which("fls") || which("debugfs")
@@ -2633,6 +2688,7 @@ def select_browser_profiles_curses(profiles)
   Curses.noecho
   Curses.curs_set(0)
   Curses.stdscr.keypad(true)
+  Curses.refresh
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2770,6 +2826,7 @@ def select_startup_to_disable_curses(entries)
   Curses.noecho
   Curses.curs_set(0)
   Curses.stdscr.keypad(true)
+  Curses.refresh
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -2964,11 +3021,11 @@ end
 def clear_clipboard(distro, pms)
   cleared = false
   if wayland_session? && need_cmd("wl-copy", distro, pms)
-    cleared = run_human_logged("wl-copy", "--clear")
+    cleared = run_human_logged("/bin/sh", "-c", "wl-copy --clear >/dev/null 2>&1")
   end
   unless cleared
     if need_cmd("xclip", distro, pms)
-      cleared = run_human_logged("/bin/sh", "-c", "printf '' | xclip -selection clipboard")
+      cleared = run_human_logged("/bin/sh", "-c", "printf '' | xclip -selection clipboard >/dev/null 2>&1")
     elsif need_cmd("xsel", distro, pms)
       cleared = run_human_logged("xsel", "-bc")
     end
@@ -3005,6 +3062,7 @@ def select_bleachbit_curses(items = BLEACHBIT_ITEMS)
   Curses.noecho
   Curses.curs_set(0)
   Curses.stdscr.keypad(true)
+  Curses.refresh
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
@@ -5109,6 +5167,7 @@ def select_steps_curses(steps)
   Curses.noecho
   Curses.curs_set(0)
   Curses.stdscr.keypad(true)
+  Curses.refresh
 
   win = Curses::Window.new(0, 0, 0, 0)
   win.keypad(true)
