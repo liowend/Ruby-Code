@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.14.56"
+SCRIPT_REVISION = "2026.12.14.57"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -1542,6 +1542,12 @@ PKG_MAP = {
   ["fedora", "python3"] => "python3",
   ["fedora", "pip3"] => "python3-pip",
   ["fedora", "pip"] => "python3-pip"
+  ["debian", "btrfs"] => "btrfs-progs",
+  ["debian", "xfs_fsr"] => "xfsprogs",
+  ["arch", "btrfs"] => "btrfs-progs",
+  ["arch", "xfs_fsr"] => "xfsprogs",
+  ["fedora", "btrfs"] => "btrfs-progs",
+  ["fedora", "xfs_fsr"] => "xfsprogs",
 }.freeze
 
 FLATPAK_PKGS = {
@@ -2177,18 +2183,19 @@ def do_smart_readouts(distro, pms)
   all_ok
 end
 
-def do_ext4_defrag(distro, pms)
+def do_fs_defrag(distro, pms)
   maybe_install_detected_fs_packages(distro, pms)
-  return false unless need_cmd("e4defrag", distro, pms)
 
+  supported_fs = %w[ext4 btrfs xfs]
   targets = discover_block_devices.select do |d|
-    d[:mounted] && d[:fstype].to_s.downcase == "ext4" && safe_user_data_mountpoint?(d[:mountpoint])
+    d[:mounted] && supported_fs.include?(d[:fstype].to_s.downcase) && safe_user_data_mountpoint?(d[:mountpoint])
   end
-  chosen = select_disk_targets(targets, title: "ext4 Defragmentation - Mounted ext4 Volumes Only", hint: "Mounted ext4")
+  chosen = select_disk_targets(targets, title: "Filesystem Defragmentation - Mounted ext4/btrfs/xfs Only", hint: "Mounted ext4/btrfs/xfs")
   return true if chosen.empty?
 
   all_ok = true
   chosen.each do |vol|
+    fs = vol[:fstype].to_s.downcase
     if ssd_or_non_rotational?(vol[:device])
       warn_say "  SSD / non-rotational drive detected for #{vol[:device]} (#{vol[:mountpoint]}); defragmenting SSDs adds write wear."
       override = ask_tty("Type DEFRAG SSD to override protection on #{vol[:mountpoint]}: ")&.strip
@@ -2198,8 +2205,18 @@ def do_ext4_defrag(distro, pms)
       end
     end
 
-    say "  Defragmenting mounted ext4 #{vol[:device]} (#{vol[:mountpoint]})..."
-    all_ok = false unless run_priv_logged("e4defrag", vol[:mountpoint])
+    say "  Defragmenting mounted #{fs} #{vol[:device]} (#{vol[:mountpoint]})..."
+    ok = case fs
+         when "ext4"
+           need_cmd("e4defrag", distro, pms) && run_priv_logged("e4defrag", vol[:mountpoint])
+         when "btrfs"
+           need_cmd("btrfs", distro, pms) && run_priv_logged("btrfs", "filesystem", "defragment", "-r", vol[:mountpoint])
+         when "xfs"
+           need_cmd("xfs_fsr", distro, pms) && run_priv_logged("xfs_fsr", "-v", vol[:mountpoint])
+         else
+           false
+         end
+    all_ok = false unless ok
   end
   all_ok
 end
@@ -4207,6 +4224,20 @@ def configure_nvidia_gsp_sleep
   true
 end
 
+def limine_config_paths
+  %w[
+    /etc/default/limine
+    /boot/limine.conf
+    /boot/limine/limine.conf
+    /boot/efi/limine.conf
+    /boot/efi/EFI/limine/limine.conf
+    /efi/limine.conf
+    /efi/EFI/limine/limine.conf
+    /boot/limine.cfg
+    /boot/limine/limine.cfg
+  ].select { |p| File.file?(p) }
+end
+
 # check if ibt=off is already in bootloader config
 def ibt_off_present?
   grub_d = Dir.exist?("/etc/default/grub.d") ? Dir.glob("/etc/default/grub.d/*.cfg").sort : []
@@ -4214,7 +4245,7 @@ def ibt_off_present?
   entries = %w[/boot/loader/entries /boot/efi/loader/entries /efi/loader/entries]
               .flat_map { |d| Dir.exist?(d) ? Dir.glob(File.join(d, "*.conf")).sort : [] }
 
-  (grub_d + grub_default + entries).any? do |path|
+  (grub_d + grub_default + entries + limine_config_paths).any? do |path|
     raw = File.read(path) rescue nil
     next false unless raw
 
@@ -4227,7 +4258,7 @@ def ibt_off_present?
   end
 end
 
-# add ibt=off to grub or systemd-boot if needed
+# add ibt=off to grub, systemd-boot, or limine if needed
 def configure_bootloader_ibt_off
   flag = "ibt=off"
   if ibt_off_present?
@@ -4281,8 +4312,62 @@ def configure_bootloader_ibt_off
     end
   end
 
+  if File.file?("/etc/default/limine")
+    raw = File.read("/etc/default/limine") rescue ""
+    addition = "\nKERNEL_CMDLINE[default]+=\" #{flag}\"\n"
+    if write_root_file("/etc/default/limine", raw + addition)
+      say "  Added #{flag} to /etc/default/limine."
+      run_priv_logged("limine-update") if which("limine-update")
+      updated_any = true
+    end
+  else
+    limine_config_paths.each do |cfg_path|
+      raw = File.read(cfg_path) rescue nil
+      next unless raw
+
+      changed = false
+      new_lines = raw.lines.map do |line|
+        if line.match?(/^\s*(?:cmdline:|kernel_cmdline=)/i) && !line.split(/[\s"']+/).include?(flag)
+          changed = true
+          line = "#{line.sub(/\s+\z/, '')} #{flag}\n"
+        end
+        line
+      end
+
+      if changed && write_root_file(cfg_path, new_lines.join)
+        say "  Added #{flag} to Limine config #{cfg_path}."
+        updated_any = true
+      end
+    end
+  end
+
   warn_say "  No supported bootloader configuration found to add #{flag}." unless updated_any
   updated_any
+end
+
+# back up and regenerate grub or limine config if available
+def do_bootloader
+  backup_config_file("/etc/default/grub")
+  backup_config_file("/boot/grub/grub.cfg")
+  limine_cfgs = limine_config_paths
+  limine_cfgs.each { |p| backup_config_file(p) }
+
+  if which("limine-update")
+    run_priv_logged("limine-update")
+  elsif which("update-grub")
+    run_priv_logged("update-grub")
+  elsif which("grub-mkconfig") && File.directory?("/boot/grub")
+    run_priv_logged("grub-mkconfig", "-o", "/boot/grub/grub.cfg")
+  elsif which("grub2-mkconfig")
+    cfg = File.directory?("/boot/grub2") ? "/boot/grub2/grub.cfg" : "/boot/efi/EFI/fedora/grub.cfg"
+    run_priv_logged("grub2-mkconfig", "-o", cfg)
+  elsif !limine_cfgs.empty?
+    say "  Limine config backed up (#{limine_cfgs.join(', ')}); no separate regeneration command required."
+    true
+  else
+    say "  No supported bootloader generator found; skipping."
+    true
+  end
 end
 
 # check if coolbits is already set in xorg config
@@ -5423,7 +5508,7 @@ all_steps = [
   { category: cat_c, default_selected: false, title: "Aggressive log cleanup", fn: -> { do_logs(distro, pms) } },
   { category: cat_c, default_selected: false, title: "BleachBit / CCleaner cleanup (curses)", fn: -> { do_bleachbit_cleanup(distro, pms) } },
   { category: cat_c, default_selected: false, title: "SMART readouts (curses drive picker)", fn: -> { do_smart_readouts(distro, pms) } },
-  { category: cat_c, default_selected: false, title: "ext4 defragmentation (mounted ext4, SSD guard)", fn: -> { do_ext4_defrag(distro, pms) } },
+  { category: cat_c, default_selected: false, title: "Filesystem defragmentation (ext4/btrfs/xfs, SSD guard)", fn: -> { do_fs_defrag(distro, pms) } },
   { category: cat_c, default_selected: false, title: "Free space erasure (curses modes + SSD warning)", fn: -> { do_free_space_erasure(distro, pms) } },
   { category: cat_c, default_selected: false, title: "ntfsfix -bd (unmounted NTFS)", fn: -> { do_ntfsfix_unmounted(distro, pms) } },
   { category: cat_c, default_selected: false, title: "Deleted file free-space scan (save/delete/restore)", fn: -> { do_deleted_file_scan(distro, pms) } },
