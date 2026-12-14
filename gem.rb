@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.14.59"
+SCRIPT_REVISION = "2026.12.14.60"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -38,6 +38,7 @@ NOW = Time.now.to_i
 DAY = 86_400
 RUN_STAMP = Time.now.strftime("%Y%m%d_%H%M%S")
 INSTALLED_CMDS = {}
+STDOUT_MUTEX = Mutex.new
 
 # find out who ran the script
 def resolve_initial_user
@@ -126,20 +127,55 @@ def which(cmd)
 end
 
 @sudo_prompt_attempted = false
+@sudo_auth_declined = false
+@sudo_keepalive_started = false
+@sudo_keepalive_mutex = Mutex.new
+
+# keep sudo timestamp fresh so short sudo timeouts (e.g. Fedora 5m default) do not expire mid-run
+def start_sudo_keepalive
+  return if Process.euid.zero? || !which("sudo")
+
+  @sudo_keepalive_mutex.synchronize do
+    return if @sudo_keepalive_started
+
+    @sudo_keepalive_started = true
+    Thread.new do
+      loop do
+        sleep 60
+        break unless system("sudo", "-n", "-v", out: File::NULL, err: File::NULL)
+      end
+      @sudo_keepalive_mutex.synchronize { @sudo_keepalive_started = false }
+    end
+  end
+end
 
 # ask for sudo password on the terminal when needed
-def ensure_sudo_session(force_prompt: false)
+def ensure_sudo_session(force_prompt: false, allow_retry: false)
   return true if Process.euid.zero?
   return false unless which("sudo")
-  return true if system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
-  return false if @sudo_prompt_attempted || !File.readable?("/dev/tty")
+
+  if system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+    @sudo_auth_declined = false
+    start_sudo_keepalive
+    return true
+  end
+  return false if @sudo_auth_declined || (!allow_retry && @sudo_prompt_attempted) || !File.readable?("/dev/tty")
 
   @sudo_prompt_attempted = true
-  say "First-run setup requires sudo; authenticating..." if force_prompt
-  ok = File.open("/dev/tty", "r+") do |tty|
-    system("sudo", "-v", in: tty, out: tty, err: tty)
+  say(force_prompt ? "First-run setup requires sudo; authenticating..." : "Sudo session expired or inactive; authenticating...")
+  ok = STDOUT_MUTEX.synchronize do
+    File.open("/dev/tty", "r+") do |tty|
+      system("sudo", "-v", in: tty, out: tty, err: tty)
+    end
   end
-  !!ok && system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+  if ok && system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
+    @sudo_auth_declined = false
+    start_sudo_keepalive
+    true
+  else
+    @sudo_auth_declined = true
+    false
+  end
 rescue StandardError
   false
 end
@@ -215,11 +251,11 @@ def can_run_privileged_cmd?
   system("sudo", "-n", "true", out: File::NULL, err: File::NULL)
 end
 
-# add sudo -n when needed
+# add sudo -n when needed, re-authenticating if the sudo session expired
 def priv_cmd(*args)
-  if Process.euid.zero?
-    args
-  elsif can_run_privileged_cmd?
+  return args if Process.euid.zero?
+
+  if can_run_privileged_cmd? || ensure_sudo_session(allow_retry: true)
     ["sudo", "-n", *args]
   else
     args
@@ -1043,7 +1079,6 @@ archive_old_logs(LOGS_DIR)
 # thread locks for safe logging
 LOG_LOCKS = Hash.new { |h, k| h[k] = Mutex.new }
 LOG_LOCKS_MUTEX = Mutex.new
-STDOUT_MUTEX = Mutex.new
 
 # make a log file path for one step
 def step_log_path(label)
@@ -1178,8 +1213,6 @@ def verbose_cmd_args(cmd)
 
   head = File.basename(args[0])
   case head
-  when "dnf"
-    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
   when "pacman"
     args.include?("--verbose") ? args : args + ["--verbose"]
   when "yay", "paru"
@@ -3909,7 +3942,7 @@ end
 def snap_installed?(pms)
   return true if pms[:snap] || which("snap")
 
-  %w[/usr/bin/snap /bin/snap /snap/bin/snap].any? do |p|
+  %w[/usr/bin/snap /bin/snap /snap/bin/snap /var/lib/snapd/snap/bin/snap].any? do |p|
     File.file?(p) && File.executable?(p)
   end
 end
@@ -3951,6 +3984,33 @@ def install_linux_mint_snapd(pms)
   if systemd_available?
     run_priv_logged("systemctl", "enable", "--now", "snapd.socket")
   end
+
+  pms[:snap] = snap_installed?(pms)
+  pms[:snap]
+end
+
+# install and enable snapd on fedora with classic snap support
+def install_fedora_snapd(pms)
+  return false unless pms[:dnf]
+
+  say "  Snap not installed; installing 'snapd' on Fedora via dnf..."
+  return false unless run_retry(2, 5, "dnf", "install", "-y", "snapd")
+
+  if systemd_available?
+    run_priv_logged("systemctl", "enable", "--now", "snapd.socket")
+  end
+
+  if !File.exist?("/snap") && !File.symlink?("/snap") && Dir.exist?("/var/lib/snapd/snap")
+    run_priv_logged("ln", "-s", "/var/lib/snapd/snap", "/snap")
+  end
+
+  %w[/var/lib/snapd/snap/bin /snap/bin].each do |snap_bin_dir|
+    if File.directory?(snap_bin_dir) && !ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).include?(snap_bin_dir)
+      ENV["PATH"] = "#{ENV.fetch('PATH', '')}#{File::PATH_SEPARATOR}#{snap_bin_dir}"
+    end
+  end
+
+  run_priv_logged("snap", "wait", "system", "seed.loaded") if which("snap")
 
   pms[:snap] = snap_installed?(pms)
   pms[:snap]
@@ -4000,6 +4060,10 @@ def ensure_snap_installed(distro, pms, os_rel = {})
     return false unless pms[:apt]
 
     install_linux_mint_snapd(pms)
+  when "fedora"
+    return false unless pms[:dnf]
+
+    install_fedora_snapd(pms)
   else
     false
   end
@@ -4041,7 +4105,14 @@ def do_enable_rpmfusion(distro, pms)
 
   free_url = "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-#{fed_ver}.noarch.rpm"
   nonfree_url = "https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-#{fed_ver}.noarch.rpm"
-  run_retry(2, 5, "dnf", "install", "-y", free_url, nonfree_url)
+  ok = run_retry(2, 5, "dnf", "install", "-y", free_url, nonfree_url)
+  unless ok
+    say "  Versioned RPM Fusion RPMs failed for Fedora #{fed_ver}; trying Rawhide release RPMs..."
+    raw_free = "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-rawhide.noarch.rpm"
+    raw_nonfree = "https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-rawhide.noarch.rpm"
+    ok = run_retry(2, 5, "dnf", "install", "-y", raw_free, raw_nonfree)
+  end
+  ok
 end
 
 # build yay from aur on arch linux
@@ -4919,6 +4990,11 @@ def do_snap(distro, pms, os_rel = {})
     return true
   end
 
+  if systemd_available? && !system("systemctl", "is-active", "--quiet", "snapd.socket", out: File::NULL, err: File::NULL)
+    run_priv_logged("systemctl", "enable", "--now", "snapd.socket")
+    run_priv_logged("snap", "wait", "system", "seed.loaded") if which("snap")
+  end
+
   ok = run_retry(2, 5, "snap", "refresh")
   out, st = Open3.capture2("snap", "list", "--all", err: File::NULL)
   if st.success?
@@ -5100,6 +5176,7 @@ end
 def do_bootloader
   backup_config_file("/etc/default/grub")
   backup_config_file("/boot/grub/grub.cfg")
+  backup_config_file("/boot/grub2/grub.cfg")
   limine_cfgs = limine_config_paths
   limine_cfgs.each { |p| backup_config_file(p) }
 
