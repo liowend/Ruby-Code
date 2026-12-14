@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.14.57"
+SCRIPT_REVISION = "2026.12.14.58"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -236,11 +236,12 @@ def ensure_dir_for_service_user(dir_path)
 
   if Process.euid.zero?
     FileUtils.mkdir_p(dir_path)
+    owner_name = target_non_root_user || SERVICE_USER
     begin
-      pw = Etc.getpwnam(SERVICE_USER)
+      pw = Etc.getpwnam(owner_name)
       FileUtils.chown(pw.uid, pw.gid, dir_path)
     rescue ArgumentError
-      # service user may not exist yet
+      # user may not exist yet
     end
     return File.directory?(dir_path)
   end
@@ -406,20 +407,21 @@ def ensure_curses_gem_installed
   return if HAS_CURSES || ENV["GEM_RUBY_CURSES_TRIED"] == "1" || !File.readable?("/dev/tty")
 
   say "Ruby curses gem not found; attempting to install..."
+  gem_cmd = Process.euid.zero? ? ["gem", "install", "curses"] : ["gem", "install", "--user-install", "curses"]
   installed = if which("apt-get")
                 system(*priv_cmd("apt-get", "update"), out: File::NULL, err: File::NULL) &&
                   system(*priv_cmd("apt-get", "install", "-y", "ruby-curses"), out: File::NULL, err: File::NULL)
               elsif which("pacman")
                 system(*priv_cmd("pacman", "-S", "--noconfirm", "--needed", "ncurses", "base-devel"), out: File::NULL, err: File::NULL) &&
-                  system("gem", "install", "--user-install", "curses", out: File::NULL, err: File::NULL)
+                  which("gem") && system(*gem_cmd, out: File::NULL, err: File::NULL)
               elsif which("dnf")
                 system(*priv_cmd("dnf", "install", "-y", "ruby-devel", "ncurses-devel", "gcc", "make", "redhat-rpm-config"), out: File::NULL, err: File::NULL) &&
-                  system("gem", "install", "--user-install", "curses", out: File::NULL, err: File::NULL)
+                  which("gem") && system(*gem_cmd, out: File::NULL, err: File::NULL)
               else
-                which("gem") && system("gem", "install", "--user-install", "curses", out: File::NULL, err: File::NULL)
+                which("gem") && system(*gem_cmd, out: File::NULL, err: File::NULL)
               end
 
-  if installed
+  if installed && system("ruby", "-rcurses", "-e", "", out: File::NULL, err: File::NULL)
     say "Installed curses; restarting script..."
     exec({ "GEM_RUBY_CURSES_TRIED" => "1" }, "ruby", current_script_path || __FILE__, *ARGV)
   else
@@ -1113,8 +1115,22 @@ def backup_config_file(path)
   stamp = Time.now.strftime("%Y%m%d_%H%M%S")
   safe_rel = path.sub(/\A\//, "").tr("/", "_")
   dest = File.join(BACKUP_DIR, "#{safe_rel}.#{stamp}.bak")
-  if (File.readable?(path) && FileUtils.cp(path, dest, preserve: true)) ||
-     (can_run_privileged_cmd? && system("sudo", "-n", "cp", "-a", path, dest, out: File::NULL, err: File::NULL))
+
+  copied = false
+  if File.readable?(path)
+    begin
+      FileUtils.cp(path, dest, preserve: true)
+      copied = File.exist?(dest)
+    rescue StandardError
+      copied = false
+    end
+  end
+
+  if !copied && can_run_privileged_cmd?
+    copied = system("sudo", "-n", "cp", "-a", path, dest, out: File::NULL, err: File::NULL)
+  end
+
+  if copied
     log_line("Backed up '#{path}' -> '#{dest}'")
     say "  Backed up #{path} -> #{dest}"
     return dest
@@ -1162,8 +1178,6 @@ def verbose_cmd_args(cmd)
 
   head = File.basename(args[0])
   case head
-  when "apt-get"
-    args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
   when "dnf"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
   when "pacman"
@@ -1174,8 +1188,6 @@ def verbose_cmd_args(cmd)
     args.include?("--verbose") || args.include?("-v") ? args : args + ["--verbose"]
   when "flatpak"
     args.include?("-v") || args.include?("--verbose") ? args : args + ["-v"]
-  when "snap"
-    args.include?("--verbose") ? args : args + ["--verbose"]
   when "git"
     if args[1] == "pull" || args[1] == "clone"
       args.include?("-v") || args.include?("--verbose") ? args : args + ["--verbose"]
@@ -1242,7 +1254,7 @@ def run_interactive_logged(*cmd, chdir: nil, log_path: current_log_file)
     end
   end
 
-  code = $CHILD_STATUS&.exitstatus || (ok ? 0 : 1)
+  code = $?&.exitstatus || (ok ? 0 : 1)
   log_line("[interactive exit=#{code}]", log_path)
   !!ok
 rescue StandardError => e
@@ -1477,6 +1489,8 @@ PKG_MAP = {
   ["debian", "nvme"] => "nvme-cli",
   ["debian", "e4defrag"] => "e2fsprogs",
   ["debian", "debugfs"] => "e2fsprogs",
+  ["debian", "btrfs"] => "btrfs-progs",
+  ["debian", "xfs_fsr"] => "xfsprogs",
   ["debian", "ntfsfix"] => "ntfs-3g",
   ["debian", "sqlite3"] => "sqlite3",
   ["debian", "fls"] => "sleuthkit",
@@ -1503,6 +1517,8 @@ PKG_MAP = {
   ["arch", "nvme"] => "nvme-cli",
   ["arch", "e4defrag"] => "e2fsprogs",
   ["arch", "debugfs"] => "e2fsprogs",
+  ["arch", "btrfs"] => "btrfs-progs",
+  ["arch", "xfs_fsr"] => "xfsprogs",
   ["arch", "ntfsfix"] => "ntfsprogs",
   ["arch", "sqlite3"] => "sqlite",
   ["arch", "fls"] => "sleuthkit",
@@ -1529,6 +1545,8 @@ PKG_MAP = {
   ["fedora", "nvme"] => "nvme-cli",
   ["fedora", "e4defrag"] => "e2fsprogs",
   ["fedora", "debugfs"] => "e2fsprogs",
+  ["fedora", "btrfs"] => "btrfs-progs",
+  ["fedora", "xfs_fsr"] => "xfsprogs",
   ["fedora", "ntfsfix"] => "ntfs-3g",
   ["fedora", "sqlite3"] => "sqlite",
   ["fedora", "fls"] => "sleuthkit",
@@ -1542,12 +1560,6 @@ PKG_MAP = {
   ["fedora", "python3"] => "python3",
   ["fedora", "pip3"] => "python3-pip",
   ["fedora", "pip"] => "python3-pip"
-  ["debian", "btrfs"] => "btrfs-progs",
-  ["debian", "xfs_fsr"] => "xfsprogs",
-  ["arch", "btrfs"] => "btrfs-progs",
-  ["arch", "xfs_fsr"] => "xfsprogs",
-  ["fedora", "btrfs"] => "btrfs-progs",
-  ["fedora", "xfs_fsr"] => "xfsprogs",
 }.freeze
 
 FLATPAK_PKGS = {
@@ -2053,7 +2065,7 @@ def select_disk_targets_curses(candidates, title:, hint:)
 
     status_y = [list_start_y + slice.length + 1, max_y - 2].min
     win.setpos(status_y, 2)
-    win.addstr("Selected: #{selected.count(true)}/#{candidates.length}")
+    win.addstr("Selected: #{selected.count(true)}/#{candidates.length}"[0, width])
 
     win.refresh
     ch = win.getch
@@ -2515,8 +2527,12 @@ def do_deleted_file_scan(distro = "other", pms = {})
           if run_priv_logged("/bin/sh", "-c", cmd) && File.exist?(out_path) && File.size(out_path).positive?
             restored_count += 1
           else
-            FileUtils.rm_f(out_path)
+            run_priv_logged("rm", "-f", out_path)
           end
+        end
+        owner_user = target_non_root_user
+        if owner_user && !owner_user.empty?
+          run_priv_logged("chown", "-R", owner_user, target_rec_dir)
         end
         say "  Restored #{restored_count}/#{recoverable.length} non-empty file(s) to #{target_rec_dir}."
       else
@@ -2754,7 +2770,7 @@ def select_browser_profiles_curses(profiles)
 
     status_y = [list_start_y + slice.length + 1, max_y - 2].min
     win.setpos(status_y, 2)
-    win.addstr("Selected profiles: #{selected.count(true)}/#{profiles.length}")
+    win.addstr("Selected profiles: #{selected.count(true)}/#{profiles.length}"[0, width])
 
     win.refresh
     ch = win.getch
@@ -2893,7 +2909,7 @@ def select_startup_to_disable_curses(entries)
 
     status_y = [list_start_y + slice.length + 1, max_y - 2].min
     win.setpos(status_y, 2)
-    win.addstr("Marked to disable: #{selected.count(true)}/#{entries.length}")
+    win.addstr("Marked to disable: #{selected.count(true)}/#{entries.length}"[0, width])
 
     win.refresh
     ch = win.getch
@@ -3128,7 +3144,7 @@ def select_bleachbit_curses(items = BLEACHBIT_ITEMS)
 
     status_y = [list_start_y + slice.length + 1, max_y - 2].min
     win.setpos(status_y, 2)
-    win.addstr("Selected: #{selected.count(true)}/#{items.length}")
+    win.addstr("Selected: #{selected.count(true)}/#{items.length}"[0, width])
 
     win.refresh
     ch = win.getch
@@ -3169,7 +3185,7 @@ def select_bleachbit_items(items = BLEACHBIT_ITEMS)
   end
   raw = ask_tty("Items [default/all/1,2,.../q]: ")&.strip&.downcase
   return nil if raw.nil? || %w[q quit c cancel].include?(raw)
-  return items.select { |it| it[:default_selected] }.map { |it| it[:id] } if %w["" d default].include?(raw) || raw.empty?
+  return items.select { |it| it[:default_selected] }.map { |it| it[:id] } if %w[d default r routine].include?(raw) || raw.empty?
   return items.map { |it| it[:id] } if %w[a all].include?(raw)
 
   nums = raw.split(",").map(&:strip).reject(&:empty?)
@@ -3554,7 +3570,6 @@ end
 
 # download a file from a url
 def fetch_url(url, dest)
-  need_cmd("curl", "other", {})
   if which("curl")
     run_priv_logged("curl", "-fsSL", url, "-o", dest)
   elsif which("wget")
@@ -4105,7 +4120,7 @@ end
 # simple check for nvidia model group and driver support
 def classify_nvidia_gpu(gpu_line)
   s = gpu_line.to_s
-  return nil unless s.match?(/\bnvidia\b/i) || s.include?("0x10de")
+  return nil unless s.match?(/\bnvidia\b/i) || s.include?("0x10de") || s.include?("[10de:")
 
   if s.match?(/\b(?:rtx\s*50|50\d0|blackwell)\b/i)
     { series: "GeForce RTX 50-series (Blackwell)", supported: true }
@@ -4345,31 +4360,6 @@ def configure_bootloader_ibt_off
   updated_any
 end
 
-# back up and regenerate grub or limine config if available
-def do_bootloader
-  backup_config_file("/etc/default/grub")
-  backup_config_file("/boot/grub/grub.cfg")
-  limine_cfgs = limine_config_paths
-  limine_cfgs.each { |p| backup_config_file(p) }
-
-  if which("limine-update")
-    run_priv_logged("limine-update")
-  elsif which("update-grub")
-    run_priv_logged("update-grub")
-  elsif which("grub-mkconfig") && File.directory?("/boot/grub")
-    run_priv_logged("grub-mkconfig", "-o", "/boot/grub/grub.cfg")
-  elsif which("grub2-mkconfig")
-    cfg = File.directory?("/boot/grub2") ? "/boot/grub2/grub.cfg" : "/boot/efi/EFI/fedora/grub.cfg"
-    run_priv_logged("grub2-mkconfig", "-o", cfg)
-  elsif !limine_cfgs.empty?
-    say "  Limine config backed up (#{limine_cfgs.join(', ')}); no separate regeneration command required."
-    true
-  else
-    say "  No supported bootloader generator found; skipping."
-    true
-  end
-end
-
 # check if coolbits is already set in xorg config
 def coolbits_enabled?
   files = []
@@ -4429,7 +4419,7 @@ def do_hybrid_nvidia_setup(distro, pms)
 
   nvidia_gpus = gpus.filter_map { |g| classify_nvidia_gpu(g) }
   has_nvidia = !nvidia_gpus.empty?
-  has_igpu = gpus.any? { |g| g.match?(/\b(intel|amd|ati|radeon)\b/i) || %w[0x8086 0x1002].any? { |v| g.include?(v) } }
+  has_igpu = gpus.any? { |g| g.match?(/\b(intel|amd|ati|radeon)\b/i) || %w[0x8086 0x1002 [8086: [1002:].any? { |v| g.include?(v) } }
   hybrid = has_nvidia && (has_igpu || gpus.length >= 2)
 
   say "  Detected display devices:"
@@ -5106,17 +5096,25 @@ def do_vbox_setup(distro, pms, os_rel)
   group_ok && cfg_ok && mod_ok
 end
 
-# back up and regenerate grub config if available
+# back up and regenerate grub or limine config if available
 def do_bootloader
   backup_config_file("/etc/default/grub")
   backup_config_file("/boot/grub/grub.cfg")
-  if which("update-grub")
+  limine_cfgs = limine_config_paths
+  limine_cfgs.each { |p| backup_config_file(p) }
+
+  if which("limine-update")
+    run_priv_logged("limine-update")
+  elsif which("update-grub")
     run_priv_logged("update-grub")
   elsif which("grub-mkconfig") && File.directory?("/boot/grub")
     run_priv_logged("grub-mkconfig", "-o", "/boot/grub/grub.cfg")
   elsif which("grub2-mkconfig")
     cfg = File.directory?("/boot/grub2") ? "/boot/grub2/grub.cfg" : "/boot/efi/EFI/fedora/grub.cfg"
     run_priv_logged("grub2-mkconfig", "-o", cfg)
+  elsif !limine_cfgs.empty?
+    say "  Limine config backed up (#{limine_cfgs.join(', ')}); no separate regeneration command required."
+    true
   else
     say "  No supported bootloader generator found; skipping."
     true
@@ -5261,6 +5259,7 @@ def select_steps_curses(steps)
     win.clear
     max_y = win.maxy
     max_x = win.maxx
+    width = [max_x - 4, 24].max
     list_start_y = 4
     visible_rows = [max_y - list_start_y - 3, 1].max
 
@@ -5274,17 +5273,16 @@ def select_steps_curses(steps)
 
     win.attron(Curses::A_BOLD)
     win.setpos(1, 2)
-    win.addstr("System Maintenance Selection (Categories A / B / C - rev #{SCRIPT_REVISION})")
+    win.addstr("System Maintenance Selection (Categories A / B / C - rev #{SCRIPT_REVISION})"[0, width])
     win.attroff(Curses::A_BOLD)
 
     win.setpos(2, 2)
-    win.addstr("j/k: move | Space: toggle | a: all | r: routine default | n: none | Enter: run | q: quit")
+    win.addstr("j/k: move | Space: toggle | a: all | r: routine default | n: none | Enter: run | q: quit"[0, width])
 
     visible_slice = rows[scroll_offset, visible_rows] || []
     visible_slice.each_with_index do |r, offset_idx|
       r_idx = scroll_offset + offset_idx
       y = list_start_y + offset_idx
-      width = [max_x - 4, 24].max
       is_cur = (r_idx == row_cursor)
 
       win.setpos(y, 2)
@@ -5320,7 +5318,7 @@ def select_steps_curses(steps)
                    ""
                  end
     win.setpos(status_y, 2)
-    win.addstr("Selected: #{chosen_count}/#{steps.length}#{range_hint}  |  Log dir: #{File.basename(LOGS_DIR)}")
+    win.addstr("Selected: #{chosen_count}/#{steps.length}#{range_hint}  |  Log dir: #{File.basename(LOGS_DIR)}"[0, width])
 
     win.refresh
     ch = win.getch
