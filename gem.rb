@@ -15,7 +15,7 @@ require "uri"
 require "zlib"
 
 # easy to edit script version number
-SCRIPT_REVISION = "2026.12.14.58"
+SCRIPT_REVISION = "2026.12.14.59"
 
 # main script settings and file paths
 REMOTE_SCRIPT_URL = "https://raw.githubusercontent.com/liowend/Ruby-Code/refs/heads/main/gem.rb"
@@ -4419,7 +4419,7 @@ def do_hybrid_nvidia_setup(distro, pms)
 
   nvidia_gpus = gpus.filter_map { |g| classify_nvidia_gpu(g) }
   has_nvidia = !nvidia_gpus.empty?
-  has_igpu = gpus.any? { |g| g.match?(/\b(intel|amd|ati|radeon)\b/i) || %w[0x8086 0x1002 [8086: [1002:].any? { |v| g.include?(v) } }
+  has_igpu = gpus.any? { |g| g.match?(/\b(intel|amd|ati|radeon)\b/i) || ["0x8086", "0x1002", "[8086:", "[1002:"].any? { |v| g.include?(v) } }
   hybrid = has_nvidia && (has_igpu || gpus.length >= 2)
 
   say "  Detected display devices:"
